@@ -690,6 +690,7 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/safety/live-gate.mjs',
     'src/session/index.mjs',
     'src/session/live-session.mjs',
+    'src/session/paper-session-identity-seal.mjs',
     'src/session/paper-session-identity.mjs',
     'src/session/paper-session.mjs',
     'src/session/recovery-session.mjs',
@@ -744,34 +745,101 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
   assert.deepEqual(inventory, expected, 'the src module set changed — review for boundary violations');
 });
 
-test('SECURITY: only the PAPER session factory can mint a PAPER session identity', () => {
-  // The AI → PAPER bridge accepts an injected session only if it is branded
-  // (R3-1). The brand is only worth anything if exactly one module can mint it,
-  // so minting is pinned to the session factory by source inspection — a second
-  // minter, or a consumer that reaches the factory to build one, would reopen the
-  // hole this invariant exists to close.
+test('SECURITY: the PAPER session identity has no minter — branding is module-private to the seal', async () => {
+  // R3-1 residual, second round. Two designs failed review:
+  //   1. `mintPaperSessionIdentity()` was exported by the identity module — review
+  //      imported it, branded `{ mode: 'PAPER', submit() {} }`, built the sink
+  //      around the fake and got one real submission;
+  //   2. the same minter was moved to a "capability" module and fenced with a
+  //      call-frame check — review defeated that with `Error.prepareStackTrace`
+  //      and with any module whose *path* merely ends in
+  //      `/session/paper-session.mjs` and exports `createPaperSession`.
+  // The brand secret and the function that applies it are now module-private to
+  // `paper-session-identity-seal.mjs`, whose only public entry point is the
+  // factory itself: there is no minter left to import and no guard left to spoof.
+  //
+  // This is the textual half of the boundary. The behavioural half is the runtime
+  // capability probe spawned by `test/paper-decision-sink.test.mjs` ('R3-1
+  // residual: no reachable export can forge a sink-accepted PAPER session'), which
+  // imports every module under `src/`, calls every export with a fake session,
+  // spoofs `Error.prepareStackTrace`, mimics the factory path and asserts the sink
+  // still refuses the fake with zero `submit()` calls.
   const identityModule = 'src/session/paper-session-identity.mjs';
+  const sealModule = 'src/session/paper-session-identity-seal.mjs';
   const factory = 'src/session/paper-session.mjs';
-  const allowedMinters = [identityModule, factory];
 
+  // 1. The identity module is verification only: no brand state at all.
+  const identitySource = source(resolve(projectRoot, identityModule));
+  for (const forbidden of ['Symbol(', 'WeakSet', 'WeakMap', 'defineProperty', 'Object.freeze']) {
+    assert.ok(!identitySource.includes(forbidden), `${identityModule} must not hold brand state (${forbidden})`);
+  }
+  assert.deepEqual(
+    [...new Set(importSpecifiers(resolve(projectRoot, identityModule)))].sort(),
+    ['../config/config-error.mjs', './paper-session-identity-seal.mjs'],
+    'the identity module verifies through the seal module and nothing else',
+  );
+  assert.deepEqual(
+    Object.keys(await import('../src/session/paper-session-identity.mjs')).sort(),
+    ['assertCanonicalPaperSession', 'describePaperSessionCandidate', 'isCanonicalPaperSession'],
+    'the identity surface is verification only',
+  );
+
+  // 2. Exactly one module defines the brand, and it is the seal.
+  const brandOwners = allModules
+    .map((file) => relative(projectRoot, file))
+    .filter((rel) => source(resolve(projectRoot, rel)).includes("Symbol('tradingbot.paper-session.identity')"));
+  assert.deepEqual(brandOwners, [sealModule], 'the brand secret exists in one module only');
+
+  // 3. The seal exports no minter: its whole surface is the factory entry point
+  //    (which brands only the object the PAPER implementation just built) and the
+  //    verification primitive. It carries no static trading dependency.
+  assert.deepEqual(
+    Object.keys(await import('../src/session/paper-session-identity-seal.mjs')).sort(),
+    ['createPaperSession', 'isBrandedPaperSession'],
+    'the seal module exports the factory entry point and the verification primitive only',
+  );
+  assert.deepEqual(
+    [...new Set(importSpecifiers(resolve(projectRoot, sealModule)))].sort(),
+    ['../config/config-error.mjs', './paper-session.mjs'],
+    'the seal reaches the PAPER implementation lazily and statically imports only the config error type',
+  );
+  assert.ok(
+    /import\('\.\/paper-session\.mjs'\)/.test(source(resolve(projectRoot, sealModule))),
+    'the implementation is reached through a lazy import, so importing the identity surface never links the trading graph',
+  );
+
+  // 4. Nothing else imports the seal, and the old capability module is gone.
+  const sealImporters = allModules
+    .map((file) => relative(projectRoot, file))
+    .filter((rel) => importSpecifiers(resolve(projectRoot, rel)).some((spec) => spec.endsWith('paper-session-identity-seal.mjs')));
+  assert.deepEqual(sealImporters.sort(), [identityModule, factory], 'only the verification surface and the factory reference the seal');
   for (const file of allModules) {
     const rel = relative(projectRoot, file);
-    if (allowedMinters.includes(rel)) continue;
+    assert.ok(!rel.includes('paper-session-identity-capability'), `${rel}: the capability module must stay deleted`);
     assert.ok(
       !source(file).includes('mintPaperSessionIdentity'),
-      `${rel} must not mint a PAPER session identity — only ${factory} may`,
+      `${rel} must not reference a PAPER session minter — there is none`,
     );
   }
 
+  // 5. The factory module re-exports the seal's entry point instead of defining
+  //    a second one, so the public module name keeps working with one binding.
+  const factorySource = source(resolve(projectRoot, factory));
   assert.ok(
-    importSpecifiers(resolve(projectRoot, factory)).includes('./paper-session-identity.mjs'),
-    'the PAPER session factory mints its identity through the identity module',
+    factorySource.includes("export { createPaperSession } from './paper-session-identity-seal.mjs';"),
+    'the factory module re-exports the canonical entry point from the seal',
+  );
+  assert.ok(
+    !/(?:export\s+)?(?:async\s+)?function\s+createPaperSession\s*\(/.test(factorySource),
+    'the factory module must not define a second createPaperSession — one binding, one brand',
   );
 
-  // The AI path verifies the brand; it must not be able to build a session (the
-  // factory would pull the execution layer into the AI module graph).
+  // 6. The AI path verifies the brand; it must not be able to build or brand a
+  //    session (the factory would pull the execution layer into the AI graph).
   const sinkRel = 'src/ai/paper-decision-sink.mjs';
   const forbiddenForSink = [
+    '../session/paper-session-identity-seal.mjs',
+    '../session/paper-session-identity-capability.mjs',
     '../session/paper-session.mjs',
     '../session/index.mjs',
     '../session/trading-session.mjs',

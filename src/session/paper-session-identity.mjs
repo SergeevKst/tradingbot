@@ -1,8 +1,9 @@
 /**
- * Canonical PAPER session identity (review round 3, finding R3-1).
+ * Canonical PAPER session identity — the *verification* surface (review round 3,
+ * findings R3-1 and its two residuals).
  *
  * The AI → PAPER bridge (`src/ai/paper-decision-sink.mjs`) is handed an
- * execution session by injection. Before this module existed it accepted any
+ * execution session by injection. Before this invariant existed it accepted any
  * object that merely *looked* like a trading session — a `submit()` function and
  * nothing else — so a canonical TESTNET / TESTNET_ONCE session, or any object
  * shaped like one, could be wired in and would happily place an authenticated
@@ -11,108 +12,64 @@
  * The fix is a construction-time invariant controlled by the PAPER session
  * implementation itself, never by the caller:
  *
- *   1. `createPaperSession()` (the canonical factory) is the only producer of a
- *      PAPER session. It mints an opaque identity token for the session object
- *      and stores it under a module-private `Symbol`;
- *   2. the token is registered in a module-private `WeakSet` and is frozen, so
- *      its membership is what is verified — not a `mode` string, not a shape;
- *   3. `isCanonicalPaperSession()` reads the brand and re-checks the WeakSet.
+ *   1. `createPaperSession()` — the canonical factory, in
+ *      `session/paper-session-identity-seal` — is the only producer of a PAPER
+ *      session. It brands the session object with an opaque identity token
+ *      stored under a module-private symbol key;
+ *   2. the token is registered in a module-private weak set of issued identities
+ *      and is frozen, so its membership is what is verified — not a `mode`
+ *      string, not a shape;
+ *   3. `isCanonicalPaperSession()` reads the brand and re-checks membership in
+ *      that registry.
+ *
+ * THIS MODULE CAN PRODUCE NOTHING. Its entire export surface is
+ * `isCanonicalPaperSession`, `assertCanonicalPaperSession` and
+ * `describePaperSessionCandidate`, and its only imports are the config error type
+ * and the seal module's verification primitive. It holds no brand, no registry
+ * and no minter.
+ *
+ * BOTH FORGERIES FOUND IN REVIEW ARE NOW STRUCTURALLY IMPOSSIBLE. The first cut
+ * exported a minter from here; review branded
+ * `{ mode: 'PAPER', submit() {} }` with it and the sink accepted the fake. The
+ * second cut moved that minter to a "capability" module and fenced it with a
+ * runtime check on the caller — which review defeated twice without any
+ * deception: `Error.prepareStackTrace = () => '… at createPaperSession
+ * (file:///trusted/src/session/paper-session.mjs:613:24)'`, and a module merely
+ * *named* `…/session/paper-session.mjs` exporting `createPaperSession`. There is
+ * no minter to import now, and there is no stack or path inspection left for
+ * either trick to rewrite: the branding function is module-private to the module
+ * that also owns the factory entry point.
  *
  * What that rejects, by construction:
  *   - a canonical TESTNET or TESTNET_ONCE session (produced by
- *     `createTestnetSession()`, never minted here);
+ *     `createTestnetSession()`, never branded);
  *   - any object claiming `mode: 'PAPER'`, with or without a `submit()` function
  *     (a claim is not an identity);
- *   - a recording stub shaped like a session.
+ *   - a recording stub shaped like a session;
+ *   - a `Proxy` wrapped around a genuine session (the token must be an own or
+ *     inherited property of a session the token's owner is an ancestor of, and a
+ *     proxy is neither).
  *
- * A plain object cannot manufacture the brand: the token has to be in this
- * module's `WeakSet` *and* it has to be owned by the candidate (or by a session
- * the candidate derives from), so copying the reflected `Symbol` onto an impostor
- * does not pass either. Property *lookup* is what is checked, so a test double may
- * be derived from a genuine PAPER session with `Object.create(genuineSession, …)`
- * — the brand is then inherited and the double is, by construction, that session
- * — but it cannot exist without first holding a genuine PAPER session.
+ * THE TEST SEAM. Property *lookup* is what is checked, so a test double may be
+ * derived from a genuine PAPER session with `Object.create(genuineSession, …)` —
+ * the brand is then inherited and the double is, by construction, that session.
+ * A double cannot exist without first holding a genuine PAPER session, there is
+ * no exported function that brands anything, and there is no test-only flag that
+ * brands an arbitrary object (such a flag would be a production forgery path).
  *
- * Scope note: this is an in-process wiring invariant. It makes the injection
- * honest; it is not a defence against code that already holds a genuine PAPER
- * session (or a reference to the token) and deliberately wraps it. Nothing in
- * `src/` does that, and `test/security.test.mjs` pins the module inventory so a
- * new caller shows up in review.
+ * SCOPE. This is an in-process wiring invariant. It makes the injection honest;
+ * it does not defend against code that already holds a genuine PAPER session and
+ * deliberately derives a wrapper with replaced behaviour around it. Nothing in
+ * `src/` does that, and the tests pin both the module inventory and the runtime
+ * capability boundary so a new caller shows up in review.
  *
  * @module session/paper-session-identity
  */
 import { ConfigError } from '../config/config-error.mjs';
+import { isBrandedPaperSession } from './paper-session-identity-seal.mjs';
 
 /**
- * Private brand key. Never exported: the only supported way to obtain its value
- * on a session is to hold a session minted by `createPaperSession()` (or one
- * that inherits from it).
- */
-const PAPER_SESSION_IDENTITY = Symbol('tradingbot.paper-session.identity');
-
-/**
- * Issued identity tokens. Membership, not shape, is the invariant.
- * @type {WeakSet<object>}
- */
-const issuedIdentities = new WeakSet();
-
-/**
- * Mint the identity token for a canonical PAPER session.
- *
- * Construction-time only: called exactly once, by `createPaperSession()`, before
- * the session object is frozen. It must never be called on a TESTNET session, a
- * live-capable substitute or a test double that does not wrap a genuine PAPER
- * session — doing so would recreate the hole this module exists to close.
- *
- * @param {object} session the PAPER session api object under construction
- * @returns {object} the same object, branded
- * @throws {ConfigError} when `session` is not an object
- */
-export function mintPaperSessionIdentity(session) {
-  if (session === null || typeof session !== 'object') {
-    throw new ConfigError('only a PAPER session object can hold a PAPER session identity', {
-      field: 'session',
-      received: session === null ? 'null' : typeof session,
-    });
-  }
-
-  const existing = /** @type {any} */ (session)[PAPER_SESSION_IDENTITY];
-  if (existing !== undefined && issuedIdentities.has(existing)) return session;
-
-  const identity = Object.freeze({ kind: 'PAPER', owner: session });
-  issuedIdentities.add(identity);
-  Object.defineProperty(session, PAPER_SESSION_IDENTITY, {
-    value: identity,
-    enumerable: false,
-    writable: false,
-    configurable: false,
-  });
-  return session;
-}
-
-/**
- * True when `ancestor` is reachable from `candidate`'s prototype chain.
- *
- * This is what keeps the brand *ownership*-bound: a token copied onto an
- * unrelated object (a symbol can be discovered with
- * `Object.getOwnPropertySymbols`) is not accepted, because the session that owns
- * the token is not an ancestor of the impostor.
- *
- * @param {object} candidate
- * @param {object} ancestor
- * @returns {boolean}
- */
-function inheritsFrom(candidate, ancestor) {
-  let proto = Object.getPrototypeOf(candidate);
-  while (proto !== null) {
-    if (proto === ancestor) return true;
-    proto = Object.getPrototypeOf(proto);
-  }
-  return false;
-}
-
-/**
- * True only for a session minted by `createPaperSession()` (or an object derived
+ * True only for a session created by `createPaperSession()` (or an object derived
  * from one, which inherits the brand and is therefore still that session).
  *
  * Never throws: an untrusted candidate is simply `false`.
@@ -121,21 +78,7 @@ function inheritsFrom(candidate, ancestor) {
  * @returns {boolean}
  */
 export function isCanonicalPaperSession(candidate) {
-  if (candidate === null || (typeof candidate !== 'object' && typeof candidate !== 'function')) {
-    return false;
-  }
-  /** @type {any} */
-  let identity;
-  try {
-    identity = /** @type {any} */ (candidate)[PAPER_SESSION_IDENTITY];
-  } catch {
-    // A hostile getter must not turn a refusal into a crash.
-    return false;
-  }
-  if (identity === null || typeof identity !== 'object') return false;
-  if (!issuedIdentities.has(identity)) return false;
-  // The token must belong to this session, or to a session it derives from.
-  return identity.owner === candidate || inheritsFrom(/** @type {object} */ (candidate), identity.owner);
+  return isBrandedPaperSession(candidate);
 }
 
 /**

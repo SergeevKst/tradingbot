@@ -154,7 +154,8 @@ Subscription allowance, **not** per-token API billing:
 | `src/providers/codex/codex-provider.mjs` | `AIProvider` adapter (`id: 'codex'`) + model policy (routine model vs Astra) |
 | `src/providers/codex/index.mjs` | provider surface |
 | `src/ai/paper-decision-sink.mjs` | the AI → PAPER bridge (B3) with the staleness gate (B5), trusted PAPER session identity (R3-1) and atomic decision admission (R3-2) |
-| `src/session/paper-session-identity.mjs` | the canonical PAPER session brand: minted by `createPaperSession()`, verified by the sink instead of a `mode` string or a `submit()` shape (R3-1) |
+| `src/session/paper-session-identity.mjs` | verification of the canonical PAPER session brand — verification **only**: `isCanonicalPaperSession`, `assertCanonicalPaperSession`, `describePaperSessionCandidate`, no brand state and no minting (R3-1) |
+| `src/session/paper-session-identity-seal.mjs` | the brand secret, the module-private function that applies it, and the canonical factory entry point `createPaperSession` (R3-1 residual, round 2) |
 | `scripts/codex_connectivity_check.mjs` | opt-in, `--yes`-gated single real call (`npm run codex:check`) |
 
 Routing integration (UAI v1.2, per-operation model resolution):
@@ -185,7 +186,7 @@ Routing integration (UAI v1.2, per-operation model resolution):
 | No duplicate decisions | provider is stateless; the sink dedupes by `symbol:side:time-bucket` and by hourly budget, and reserves both **before** the `submit()` await so concurrent `applyAnalysis()` calls cannot slip past either check |
 | Audit | transport logs duration/token counts only (never prompt or answer text); the sink emits frozen audit events (`AI_PAPER_PROPOSAL`, `AI_PAPER_DECISION`, `AI_PAPER_DECISION_REFUSED`, `AI_PAPER_SUBMIT_FAILED`) |
 | No exchange path | the transport imports no trading module; the sink imports no exchange/execution module and calls `PaperSession.submit()` only |
-| Only a real PAPER session | the sink requires the canonical PAPER session brand minted by `createPaperSession()` (an opaque token in a module-private `WeakSet`); a TESTNET/TESTNET_ONCE session, a live-capable substitute and a `mode`-claiming or `submit()`-shaped object throw at construction |
+| Only a real PAPER session | the sink requires the canonical PAPER session brand applied by `createPaperSession()` (a frozen identity object in a module-private registry, under a module-private symbol key). The function that applies it is module-private to `paper-session-identity-seal.mjs`, which exports only the factory entry point and the verification primitive, so no import, call shape, spoofed call stack or factory-path lookalike can brand an impostor; a TESTNET/TESTNET_ONCE session, a live-capable substitute and a `mode`-claiming or `submit()`-shaped object throw at construction |
 
 One deliberate architectural exception: `test/security.test.mjs` bans process
 spawning outside the storage layer. The Codex transport is added to that
@@ -223,18 +224,98 @@ canonical TESTNET session (or a TESTNET-shaped stub) could be wired in and would
 place an authenticated order with an AI-derived proposal. It now requires the
 *canonical* PAPER session, identified at construction:
 
-- `createPaperSession()` mints a per-session opaque token into a module-private
-  `WeakSet` and stores it under a module-private `Symbol`
-  (`src/session/paper-session-identity.mjs`), before the session is frozen;
-- `createPaperDecisionSink()` verifies that token (`assertCanonicalPaperSession`)
+- `createPaperSession()` brands the session with a per-session opaque token — a
+  frozen identity object in a module-private registry, stored under a
+  module-private symbol key — before the session is frozen;
+- `createPaperDecisionSink()` verifies that brand (`assertCanonicalPaperSession`)
   and throws `ConfigError` otherwise — before any submission can be attempted;
 - a `mode: 'PAPER'` claim, a `submit()` shape and a canonical TESTNET/TESTNET_ONCE
-  session are all refused, and nothing outside the PAPER factory can mint a token.
+  session are all refused, and the function that applies the brand is not on any
+  public surface (see the round-2 residual below).
 
-Tests that need a recording session now *derive* the double from a genuine PAPER
+Tests that need a recording session still *derive* the double from a genuine PAPER
 session with `Object.create(genuineSession, { submit })`: the brand is inherited,
 so the invariant is not weakened for tests, and a double cannot be built without a
 real PAPER session behind it.
+
+##### R3-1 residual, round 1 — the minter was relocated, not removed
+
+The first cut left the *minting* function on the public surface:
+`mintPaperSessionIdentity()` was exported by `paper-session-identity.mjs`. The
+independent gate imported it, branded `{ mode: 'PAPER', submit() {} }`, built the
+sink around the fake and got one real submission (`calls: 1`). A private `Symbol`
+is worth nothing if the same module hands out the brand to every importer, and the
+import-inventory assertion only checked which module *text* mentioned the minter —
+it could not enforce a capability boundary.
+
+The second cut moved that minter to a "capability" module and fenced it with a
+runtime check on the caller: the first stack frame outside the module had to name
+`createPaperSession` in `paper-session.mjs`. The gate defeated it twice, without
+`eval` and without a `# sourceURL`:
+
+- **B — `Error.prepareStackTrace`** (a documented V8 global) rewrote the stack the
+  guard read: `Error.prepareStackTrace = () => '… at createPaperSession
+  (file:///trusted/src/session/paper-session.mjs:613:24)'` → branded, sink built,
+  `submit()` called once;
+- **C — a file merely named like the factory**: any module whose path contains
+  `/session/paper-session.mjs` and which exports `createPaperSession` passed the
+  same check, with global objects untouched.
+
+Both are non-deceptive, single-line bypasses. A string read from a caller-controlled
+call stack is not a capability boundary, and the residual paragraph that filed them
+under "deliberate deception" understated them.
+
+##### R3-1 residual, round 2 — the branding function is module-private
+
+The capability is now private in the only sense JavaScript can enforce: the code
+that applies the brand lives in the same module as the secret, and that module
+exports no minter.
+
+- `src/session/paper-session-identity-seal.mjs` holds the brand symbol, the
+  registry of issued identities and the function that applies them. That function
+  is module-private. The module's public surface is exactly `createPaperSession`
+  (the canonical factory entry point, which brands only the object the PAPER
+  implementation just built) and `isBrandedPaperSession` (verification, which
+  confers no authority);
+- `src/session/paper-session-identity.mjs` is verification only —
+  `isCanonicalPaperSession`, `assertCanonicalPaperSession`,
+  `describePaperSessionCandidate` — and holds no brand state at all;
+- `src/session/paper-session.mjs` builds the api object (`buildPaperSessionApi`)
+  and re-exports `createPaperSession` from the seal, so the public module name and
+  every existing caller are unchanged. `paper-session-identity-capability.mjs` is
+  deleted.
+
+The trade-off, stated openly: in a single JavaScript realm two modules can share a
+secret only through an export, and an exported brand is exactly the forgery. The
+factory *entry point* therefore has to live next to the secret. The other rule —
+the AI path must not link the trading graph, so the sink must not import
+`paper-session.mjs` — is preserved by reaching the implementation through a lazy
+`import('./paper-session.mjs')` inside `createPaperSession()`, which runs only when
+a session is actually created. Importing the seal module, or the identity module
+built on it, links the config error type and nothing else.
+
+There is no stack inspection, no path inspection and no caller inspection left, so
+neither bypass B nor C has anything to defeat. That is asserted rather than
+described: `test/fixtures/paper-session-forge-probe.mjs` imports **every** module
+under `src/`, calls **every** reachable export (~850 callables × 3 argument shapes)
+with a fake PAPER session, re-sweeps the identity modules with
+`Error.prepareStackTrace` spoofed to the reviewer's payload, imports a real module
+at `…/session/paper-session.mjs` that mirrors the factory, and only then builds the
+sink around the fake. Result: no brand symbol on the fake, `submit()` = 0, sink
+construction refused. The same three attacks are also run in-process by
+`test/paper-decision-sink.test.mjs`, together with an export-surface sweep that
+asserts no exported binding can brand a caller-supplied object.
+
+Honest residual: `buildPaperSessionApi()` is importable and returns a genuine but
+*unbranded* paper session; it grants no authority over any other object, and the
+PAPER implementation was always constructible by anyone. A holder of a genuine
+PAPER session can derive a double from it (`Object.create`), which is the supported
+test seam. Code that deliberately wraps a genuine session, that edits the seal
+module, or that tampers with the realm's globals (`Object.getPrototypeOf`,
+`Object.defineProperty`, …) is deception inside the trusted repository; no
+in-process boundary can exclude it, and it stays covered by review and by the probe
+above. There is no test-only flag that brands an arbitrary object, because such a
+flag would be a production forgery path.
 
 #### Review round 3, R3-2 — atomic concurrent decision admission
 
@@ -262,11 +343,14 @@ budget belong to B6/B7.
 
 ### 2.4 Tests
 
-`npm test` on this branch: **1002 tests, 998 pass, 3 fail, 1 skipped**. The three
+`npm test` on this branch: **1006 tests, 1002 pass, 3 fail, 1 skipped**. The three
 failures are the pre-existing B4 prompt-contract tests on `main`
 (`telegram-guard` G-5, `telegram-ideas` S-5, `telegram-monitor` prompt versions)
 — unchanged, not weakened. Measured baseline at `e2ea04df` with dependencies
-installed: 991 tests, 987 pass, the same three failures, 1 skipped.
+installed: 991 tests, 987 pass, the same three failures, 1 skipped. The round-3
+fix measured 1002/998; the first R3-1 residual revision 1004/1000; this revision
+replaces one declaration-only test with three adversarial ones (+2) and nothing
+else.
 
 New tests (+50):
 
@@ -275,11 +359,16 @@ New tests (+50):
 | `test/codex-cli-transport.test.mjs` | 12 | fixed argv/no shell/stdin prompt, schema file, env allowlist, timeout+SIGKILL, single-flight, budget window, malformed requests, sanitized failures, CLI error events, JSONL parsing |
 | `test/codex-provider.test.mjs` | 14 | valid answer → `AIAnalysis`, non-JSON, schema violation, out-of-range confidence, transport failure, throwing transport, Astra policy, unknown model/operation, wiring errors, config defaults, env filtering |
 | `test/codex-routing.test.mjs` | 11 | closed provider enums, profile/manifest/registry acceptance and refusals, `cli://codex` sentinel rules, resolver, factory (disabled/enabled/Astra/profile-mismatch), HTTP provider still needs a key |
-| `test/paper-decision-sink.test.mjs` | 23 | disabled by default, LONG/SHORT geometry, ATR clamping, neutral/low-confidence/unusable refusals, stale market (B5), duplicate suppression, budget, throwing session, end-to-end PAPER fill, Risk Engine still rejects; **R3-1** — canonical PAPER session accepted, TESTNET and TESTNET_ONCE sessions, a `mode: 'PAPER'` impostor and a TESTNET-shaped stub rejected with zero `submit()` calls and zero exchange requests; **R3-2** — simultaneous identical decisions submit once, concurrent distinct decisions cannot exceed the budget, a delayed submission cannot bypass dedupe, a throwing submission keeps its reservation |
+| `test/paper-decision-sink.test.mjs` | 27 | disabled by default, LONG/SHORT geometry, ATR clamping, neutral/low-confidence/unusable refusals, stale market (B5), duplicate suppression, budget, throwing session, end-to-end PAPER fill, Risk Engine still rejects; **R3-1** — canonical PAPER session accepted, TESTNET and TESTNET_ONCE sessions, a `mode: 'PAPER'` impostor and a TESTNET-shaped stub rejected with zero `submit()` calls and zero exchange requests; **R3-1 residual** — the identity surface exports no minter, no exported binding of the identity or seal module can brand a fake, a `prepareStackTrace`-spoofed call stack forges nothing, a module at `…/session/paper-session.mjs` that mimics the factory forges nothing, and the spawned probe proves that calling the entire `src/` export surface (plus both bypasses) cannot obtain a sink-accepted fake (`submit()` = 0); **R3-2** — simultaneous identical decisions submit once, concurrent distinct decisions cannot exceed the budget, a delayed submission cannot bypass dedupe, a throwing submission keeps its reservation |
 
 Plus `test/security.test.mjs` gained the compensating assertions above, the
-module-inventory entry for `paper-session-identity.mjs`, and one guard that pins
-identity minting to the PAPER session factory (25/25 pass).
+module-inventory entries for `paper-session-identity.mjs` and
+`paper-session-identity-seal.mjs`, and one guard that keeps the branding function
+module-private: the identity surface holds no brand state and exports three
+verification names, exactly one module defines the brand, the seal exports only the
+factory entry point and the verification primitive, only the identity module and
+the factory reference the seal, and the sink still imports the identity module and
+nothing from the trading boundary (25/25 pass).
 
 ### 2.5 Real end-to-end adapter check
 

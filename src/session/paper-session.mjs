@@ -38,7 +38,13 @@ import { createJournal, createJournalEvent, JOURNAL_EVENT } from '../state/journ
 import { savePaperState, loadPaperState, resetPaperState } from '../state/state-store.mjs';
 import { createPaperExecutionAdapter } from '../execution/paper-execution-adapter.mjs';
 import { createDefaultStrategyRegistry, buildMarketContext } from '../strategy/index.mjs';
-import { mintPaperSessionIdentity } from './paper-session-identity.mjs';
+
+// The canonical factory entry point lives next to the identity secret
+// (`session/paper-session-identity-seal`), so that the brand can never be typed
+// out of a second module. It is re-exported here to keep the public module name
+// stable for every existing caller; it reaches `buildPaperSessionApi()` below
+// through a lazy import, so the identity/seal modules stay free of this graph.
+export { createPaperSession } from './paper-session-identity-seal.mjs';
 
 /**
  * @typedef {object} PaperSessionOptions
@@ -54,14 +60,20 @@ import { mintPaperSessionIdentity } from './paper-session-identity.mjs';
  */
 
 /**
- * Create and restore a paper trading session.
+ * Build and restore the PAPER session api object.
+ *
+ * This is the implementation half of the canonical factory. The public entry
+ * point is `createPaperSession()` in `session/paper-session-identity-seal`; it
+ * calls this function and brands the result. Calling this function directly
+ * yields a genuine but *unbranded* PAPER session, which the AI decision sink
+ * refuses — building one confers no authority and never did.
  *
  * Restoration is FAIL CLOSED: corrupt persisted state throws rather than
  * quietly starting a new 340 USD account.
  *
  * @param {PaperSessionOptions} options
  */
-export async function createPaperSession(options) {
+export async function buildPaperSessionApi(options) {
   if (options === null || typeof options !== 'object') {
     throw new ConfigError('createPaperSession requires options');
   }
@@ -603,12 +615,12 @@ export async function createPaperSession(options) {
     );
   }
 
-  // The returned object is the *canonical* PAPER session: it carries a
-  // construction-time identity minted here (R3-1), so a consumer that must not
-  // be driven by anything else — the AI decision sink — can prove what it holds.
-  // Minting happens before the freeze, and the brand cannot be added, replaced or
-  // removed afterwards. Nothing else in `src/` mints one.
-  return Object.freeze(mintPaperSessionIdentity(api));
+  // The returned object is the PAPER session api. It is NOT branded here: the
+  // brand is a capability and it must never be reachable from a second module,
+  // so `createPaperSession()` in `session/paper-session-identity-seal` — the
+  // module that owns the secret — applies it to this object and freezes the
+  // result. No external code runs between this return and that seal.
+  return api;
 }
 
 /** The uniform "strategy emitted no proposal" result. */

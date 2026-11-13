@@ -18,9 +18,13 @@
  *     PAPER session — the one branded at construction by `createPaperSession()`
  *     (`session/paper-session-identity`). A `submit()`-shaped object, a TESTNET
  *     or TESTNET_ONCE session and a live-capable substitute are rejected before
- *     any submission, and nothing else can manufacture the brand. The module
- *     imports no exchange, order or signing module at all, so an AI decision has
- *     no path to a real order;
+ *     any submission. Verification is a separate surface from branding, and
+ *     branding is not reachable at all: the brand secret and the function that
+ *     applies it are module-private to
+ *     `session/paper-session-identity-seal`, whose only public entry point is the
+ *     factory itself — so no import, no call shape and no spoofed call stack can
+ *     manufacture the brand for an impostor. The module imports no exchange, order
+ *     or signing module at all, so an AI decision has no path to a real order;
  *   - the model never sizes: `quantity`/`leverage` are not in the proposal;
  *     stop distance is a deterministic function of the market snapshot (ATR when
  *     present, a bounded fraction of price otherwise);
@@ -167,7 +171,7 @@ export function createPaperDecisionSink(options) {
   // R3-1 — identity, not shape. A canonical TESTNET/TESTNET_ONCE session, a
   // live-capable substitute and any hand-rolled `submit()` object are refused
   // here, at construction, so they can never receive a single submission. The
-  // brand is minted by `createPaperSession()` and the session is frozen, so this
+  // brand is applied by the canonical factory and the session is frozen, so this
   // one check holds for the lifetime of the sink.
   assertCanonicalPaperSession(paperSession, { field: 'paperSession', owner: 'paper decision sink' });
   if (typeof /** @type {any} */ (paperSession).submit !== 'function') {

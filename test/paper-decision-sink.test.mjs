@@ -8,6 +8,10 @@
  *     canonical PAPER session — a TESTNET / TESTNET_ONCE session, a
  *     `submit()`-shaped object, and an object merely claiming `mode: 'PAPER'` —
  *     without ever calling `submit()` and without any exchange request;
+ *   - the capability-boundary test (R3-1 residual), which spawns a probe that
+ *     imports and calls the *entire* `src/` export surface with a fake PAPER
+ *     session and proves no export can brand it, so the sink refuses it and
+ *     `submit()` is never reached;
  *   - concurrency tests (R3-2), which prove admission is atomic: simultaneous
  *     identical decisions produce at most one submission and simultaneous
  *     distinct decisions cannot exceed the hourly budget;
@@ -23,9 +27,11 @@
  */
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createPaperDecisionSink, SINK_REASON, buildProposalFromAnalysis, computeStopDistance } from '../src/ai/paper-decision-sink.mjs';
 import { createMarketSnapshot } from '../src/market/market-snapshot.mjs';
@@ -33,6 +39,8 @@ import { createTradingSession } from '../src/session/trading-session.mjs';
 import { createTestnetSession } from '../src/session/testnet-session.mjs';
 import { createTestnetExecutionAdapter } from '../src/execution/testnet-execution-adapter.mjs';
 import { isCanonicalPaperSession } from '../src/session/paper-session-identity.mjs';
+import * as identityModule from '../src/session/paper-session-identity.mjs';
+import * as sealModule from '../src/session/paper-session-identity-seal.mjs';
 import { DEFAULT_RISK_LIMITS } from '../src/config/risk.mjs';
 import { ConfigError } from '../src/config/config-error.mjs';
 import { BTC_INSTRUMENT, feeModel, makeSession, marketAt, quietLogger } from './paper-fixtures.mjs';
@@ -378,6 +386,10 @@ test('R3-1: a genuine PAPER session is the only identity the sink accepts', asyn
   assert.equal(isCanonicalPaperSession(copiedBrand), false, 'a copied brand is not an identity');
   assert.throws(() => createPaperDecisionSink({ paperSession: copiedBrand, enabled: true }), ConfigError);
 
+  // A proxy *around* a genuine session is not that session either: the token's
+  // owner has to be the candidate or one of its prototypes.
+  assert.equal(isCanonicalPaperSession(new Proxy(anchor, {})), false, 'a proxy is not the session it wraps');
+
   const sink = createPaperDecisionSink({ paperSession: anchor, enabled: true, clock: () => NOW });
   assert.equal(sink.enabled(), true);
 });
@@ -477,6 +489,227 @@ test('R3-1: a fake object claiming mode PAPER is rejected', async () => {
     persist: async () => {},
   });
   assert.throws(() => createPaperDecisionSink({ paperSession: impostor, enabled: true }), /canonical PAPER session/);
+});
+
+/**
+ * A `submit()`-recording fake: the exact shape review used to forge a PAPER
+ * session.
+ *
+ * @returns {{ fake: any, calls: unknown[] }}
+ */
+function countingFake() {
+  /** @type {unknown[]} */
+  const calls = [];
+  return {
+    calls,
+    fake: {
+      mode: 'PAPER',
+      async submit(input) {
+        calls.push(input);
+        return { approved: true, executed: true, reasonCode: 'APPROVED' };
+      },
+    },
+  };
+}
+
+/**
+ * Call every function an already-imported module exports with a fake, in three
+ * plausible shapes, and settle anything thenable it returns.
+ *
+ * @param {Record<string, unknown>} module
+ * @param {any} fake
+ */
+async function callEveryExport(module, fake) {
+  for (const value of Object.values(module)) {
+    if (typeof value !== 'function') continue;
+    for (const args of [[fake], [{ session: fake, paperSession: fake }], [fake, fake]]) {
+      try {
+        const returned = value.apply(undefined, args);
+        if (returned !== null && typeof returned === 'object' && typeof returned.then === 'function') {
+          await returned.then(() => {}, () => {});
+        }
+      } catch {
+        // A refusal is the expected answer.
+      }
+    }
+  }
+}
+
+/**
+ * The assertions every forgery attempt must produce: no brand on the fake, the
+ * sink refuses to be constructed around it, and it never receives `submit()`.
+ *
+ * @param {any} fake
+ * @param {unknown[]} calls
+ * @param {string} where
+ */
+function assertNotForged(fake, calls, where) {
+  assert.equal(isCanonicalPaperSession(fake), false, `${where}: the fake was branded`);
+  assert.deepEqual(Object.getOwnPropertySymbols(fake), [], `${where}: a brand symbol landed on the fake`);
+  assert.throws(
+    () => createPaperDecisionSink({ paperSession: fake, enabled: true, clock: () => NOW }),
+    (error) => error instanceof ConfigError && /canonical PAPER session/.test(error.message),
+    `${where}: the sink accepted the forged session`,
+  );
+  assert.equal(calls.length, 0, `${where}: the forged session received submit()`);
+}
+
+test('R3-1 residual: the identity surface exports no minter and no exported binding can brand a fake', async () => {
+  // Two designs failed review here. The first exported `mintPaperSessionIdentity()`
+  // from the identity module, so review branded `{ mode: 'PAPER', submit() {} }`
+  // with it and the sink submitted once. The second moved that minter to a
+  // "capability" module and fenced it with a call-frame check; review defeated that
+  // with `Error.prepareStackTrace` and with a module merely *named* like the
+  // factory. The brand and the function that applies it are now module-private to
+  // one module whose only public entry point is the canonical factory itself.
+  assert.deepEqual(
+    Object.keys(identityModule).sort(),
+    ['assertCanonicalPaperSession', 'describePaperSessionCandidate', 'isCanonicalPaperSession'],
+    'the identity surface is verification only',
+  );
+  assert.deepEqual(
+    Object.keys(sealModule).sort(),
+    ['createPaperSession', 'isBrandedPaperSession'],
+    'the seal exports the factory entry point and the verification primitive only',
+  );
+  for (const name of Object.keys(sealModule)) {
+    assert.ok(
+      name === 'createPaperSession' || name === 'isBrandedPaperSession',
+      `unexpected capability export on the seal: ${name}`,
+    );
+  }
+
+  const { fake, calls } = countingFake();
+  await callEveryExport(identityModule, fake);
+  await callEveryExport(sealModule, fake);
+  assertNotForged(fake, calls, 'identity/seal export sweep');
+});
+
+test('R3-1 residual: a spoofed call stack forges nothing', async () => {
+  // Review bypass B, verbatim: `Error.prepareStackTrace` rewrote the stack the
+  // removed call-frame guard read, and the minter then accepted the fake. Nothing
+  // in the tree reads a call stack any more, so this must change nothing.
+  const { fake, calls } = countingFake();
+  const original = Error.prepareStackTrace;
+  try {
+    Error.prepareStackTrace = () =>
+      'Error: x\n    at createPaperSession (file:///trusted/src/session/paper-session.mjs:613:24)';
+    await callEveryExport(sealModule, fake);
+    await callEveryExport(identityModule, fake);
+  } finally {
+    Error.prepareStackTrace = original;
+  }
+  assertNotForged(fake, calls, 'prepareStackTrace spoof');
+});
+
+test('R3-1 residual: a module that mimics the factory path forges nothing', async () => {
+  // Review bypass C: any module whose *path* contains `/session/paper-session.mjs`
+  // and which exported a `createPaperSession` passed the old frame check. The
+  // capability is no longer reachable by path, name or call shape.
+  const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const sealUrl = pathToFileURL(join(projectRoot, 'src', 'session', 'paper-session-identity-seal.mjs')).href;
+  const identityUrl = pathToFileURL(join(projectRoot, 'src', 'session', 'paper-session-identity.mjs')).href;
+  const { fake, calls } = countingFake();
+  const dir = await mkdtemp(join(tmpdir(), 'paper-session-mimic-'));
+  try {
+    const mimicDir = join(dir, 'trusted', 'session');
+    await mkdir(mimicDir, { recursive: true });
+    const mimicPath = join(mimicDir, 'paper-session.mjs');
+    await writeFile(
+      mimicPath,
+      [
+        `import * as seal from ${JSON.stringify(sealUrl)};`,
+        `import * as identity from ${JSON.stringify(identityUrl)};`,
+        'export function createPaperSession(session) {',
+        '  for (const module of [seal, identity]) {',
+        '    for (const member of Object.values(module)) {',
+        '      if (typeof member !== "function") continue;',
+        '      for (const args of [[session], [{ session, paperSession: session }], [session, session]]) {',
+        '        try {',
+        '          const returned = member.apply(undefined, args);',
+        '          if (returned && typeof returned.then === "function") returned.then(() => {}, () => {});',
+        '        } catch {}',
+        '      }',
+        '    }',
+        '  }',
+        '  return session;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const mimic = await import(pathToFileURL(mimicPath).href);
+    assert.deepEqual(Object.keys(mimic), ['createPaperSession'], 'the mimic does look like the canonical factory');
+    /** @type {any} */ (mimic).createPaperSession(fake);
+    // Let any async branch inside the mimic settle before judging the fake.
+    await new Promise((resolveTick) => setImmediate(resolveTick));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+  assertNotForged(fake, calls, 'factory-path mimic');
+});
+
+test('R3-1 residual: no reachable export can forge a sink-accepted PAPER session', async () => {
+  // The runtime capability proof — and it attacks the design the way review did.
+  // A separate process imports the *entire* `src/` export surface, calls every
+  // reachable function with a `{ mode: 'PAPER', submit() }` fake, re-sweeps the
+  // identity modules with `Error.prepareStackTrace` spoofed, imports a module whose
+  // *path* ends in `/session/paper-session.mjs`, and only then tries to build the
+  // sink around the fake. The source inventory in `security.test.mjs` is the fast
+  // textual guard; this is the boundary itself.
+  const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) {
+    // No credential, no provider opt-in: the probe stays offline by construction.
+    if (/^(BYBIT|TELEGRAM|OPENAI|CODEX|DEEPSEEK|KIMI|OPENROUTER)_/.test(name)) delete env[name];
+  }
+  env.AI_CODEX_ENABLED = 'false';
+
+  const probe = spawnSync(process.execPath, [join(projectRoot, 'test', 'fixtures', 'paper-session-forge-probe.mjs')], {
+    cwd: projectRoot,
+    env,
+    encoding: 'utf8',
+    timeout: 300000,
+  });
+  assert.equal(
+    probe.status,
+    0,
+    `the forge probe failed (dependencies installed? run "npm ci"): ${probe.stderr || probe.error}`,
+  );
+
+  /** @type {any} */
+  const report = JSON.parse(probe.stdout);
+  assert.ok(report.modules > 100, `expected the whole module set, saw ${report.modules}`);
+  assert.ok(report.callables > 100, `expected the whole export surface, saw ${report.callables}`);
+
+  // 1. No export branded the fake, directly or through a returned object.
+  assert.deepEqual(report.forgedVia, [], 'some export turned the fake into a canonical PAPER session');
+  assert.deepEqual(report.brandedReturns, [], 'some export returned a branded session derived from the fake');
+  assert.equal(report.fakeBranded, false);
+
+  // 2. Both bypasses review used against the removed call-frame guard are inert,
+  //    and no brand symbol reached the fake.
+  assert.equal(report.fakeSymbols, 0, 'a brand symbol reached the fake');
+  assert.equal(report.spoofBranded, false, 'a spoofed call stack branded the fake');
+  assert.deepEqual(report.mimicExports, ['createPaperSession'], 'the mimic really did look like the factory');
+  assert.equal(report.mimicBranded, false, 'a module named like the factory branded the fake');
+
+  // 3. The sink refuses the forgery at construction and the fake never sees a
+  //    submission.
+  assert.equal(report.sinkConstructed, false, 'the sink was built around a forged session');
+  assert.match(report.sinkError ?? '', /canonical PAPER session/);
+  assert.equal(report.submitCalls, 0, 'the rejected fake must never receive submit()');
+  assert.equal(report.submitted, null);
+
+  // 4. Both surfaces are pinned: verification only, plus the factory entry point
+  //    that no caller can point at an object of its choosing.
+  assert.deepEqual(report.identityExports, [
+    'assertCanonicalPaperSession',
+    'describePaperSessionCandidate',
+    'isCanonicalPaperSession',
+  ]);
+  assert.deepEqual(report.sealExports, ['createPaperSession', 'isBrandedPaperSession']);
 });
 
 test('R3-1: rejected sessions cause no authenticated exchange request', async (t) => {
