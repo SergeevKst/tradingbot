@@ -262,7 +262,7 @@ budget belong to B6/B7.
 
 ### 2.4 Tests
 
-`npm test` on this branch: **1001 tests, 997 pass, 3 fail, 1 skipped**. The three
+`npm test` on this branch: **1002 tests, 998 pass, 3 fail, 1 skipped**. The three
 failures are the pre-existing B4 prompt-contract tests on `main`
 (`telegram-guard` G-5, `telegram-ideas` S-5, `telegram-monitor` prompt versions)
 — unchanged, not weakened. Measured baseline at `e2ea04df` with dependencies
@@ -277,8 +277,9 @@ New tests (+50):
 | `test/codex-routing.test.mjs` | 11 | closed provider enums, profile/manifest/registry acceptance and refusals, `cli://codex` sentinel rules, resolver, factory (disabled/enabled/Astra/profile-mismatch), HTTP provider still needs a key |
 | `test/paper-decision-sink.test.mjs` | 23 | disabled by default, LONG/SHORT geometry, ATR clamping, neutral/low-confidence/unusable refusals, stale market (B5), duplicate suppression, budget, throwing session, end-to-end PAPER fill, Risk Engine still rejects; **R3-1** — canonical PAPER session accepted, TESTNET and TESTNET_ONCE sessions, a `mode: 'PAPER'` impostor and a TESTNET-shaped stub rejected with zero `submit()` calls and zero exchange requests; **R3-2** — simultaneous identical decisions submit once, concurrent distinct decisions cannot exceed the budget, a delayed submission cannot bypass dedupe, a throwing submission keeps its reservation |
 
-Plus `test/security.test.mjs` gained the compensating assertions above (24/24
-pass).
+Plus `test/security.test.mjs` gained the compensating assertions above, the
+module-inventory entry for `paper-session-identity.mjs`, and one guard that pins
+identity minting to the PAPER session factory (25/25 pass).
 
 ### 2.5 Real end-to-end adapter check
 
