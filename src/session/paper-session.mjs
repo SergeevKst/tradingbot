@@ -38,6 +38,7 @@ import { createJournal, createJournalEvent, JOURNAL_EVENT } from '../state/journ
 import { savePaperState, loadPaperState, resetPaperState } from '../state/state-store.mjs';
 import { createPaperExecutionAdapter } from '../execution/paper-execution-adapter.mjs';
 import { createDefaultStrategyRegistry, buildMarketContext } from '../strategy/index.mjs';
+import { mintPaperSessionIdentity } from './paper-session-identity.mjs';
 
 /**
  * @typedef {object} PaperSessionOptions
@@ -602,7 +603,12 @@ export async function createPaperSession(options) {
     );
   }
 
-  return Object.freeze(api);
+  // The returned object is the *canonical* PAPER session: it carries a
+  // construction-time identity minted here (R3-1), so a consumer that must not
+  // be driven by anything else — the AI decision sink — can prove what it holds.
+  // Minting happens before the freeze, and the brand cannot be added, replaced or
+  // removed afterwards. Nothing else in `src/` mints one.
+  return Object.freeze(mintPaperSessionIdentity(api));
 }
 
 /** The uniform "strategy emitted no proposal" result. */

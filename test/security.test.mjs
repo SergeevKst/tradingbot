@@ -690,6 +690,7 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/safety/live-gate.mjs',
     'src/session/index.mjs',
     'src/session/live-session.mjs',
+    'src/session/paper-session-identity.mjs',
     'src/session/paper-session.mjs',
     'src/session/recovery-session.mjs',
     'src/session/testnet-bootstrap.mjs',

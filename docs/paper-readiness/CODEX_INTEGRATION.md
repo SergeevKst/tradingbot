@@ -153,7 +153,8 @@ Subscription allowance, **not** per-token API billing:
 | `src/providers/codex/codex-cli-transport.mjs` | the only module that starts a process: fixed argv, prompt on stdin, schema file, JSONL parsing, hard timeout, single-flight, hourly budget, sanitized stderr |
 | `src/providers/codex/codex-provider.mjs` | `AIProvider` adapter (`id: 'codex'`) + model policy (routine model vs Astra) |
 | `src/providers/codex/index.mjs` | provider surface |
-| `src/ai/paper-decision-sink.mjs` | the AI → PAPER bridge (B3) with the staleness gate (B5) |
+| `src/ai/paper-decision-sink.mjs` | the AI → PAPER bridge (B3) with the staleness gate (B5), trusted PAPER session identity (R3-1) and atomic decision admission (R3-2) |
+| `src/session/paper-session-identity.mjs` | the canonical PAPER session brand: minted by `createPaperSession()`, verified by the sink instead of a `mode` string or a `submit()` shape (R3-1) |
 | `scripts/codex_connectivity_check.mjs` | opt-in, `--yes`-gated single real call (`npm run codex:check`) |
 
 Routing integration (UAI v1.2, per-operation model resolution):
@@ -181,9 +182,10 @@ Routing integration (UAI v1.2, per-operation model resolution):
 | Fail closed | every transport failure maps to `PROVIDER_ERROR` / `INVALID_OUTPUT`; a model answer can never become an approval, a size or an order |
 | Bounded usage | single in-flight call, sliding-window hourly budget, hard timeout (`AI_CODEX_TIMEOUT_MS`, default 120 s) |
 | Astra only where configured | `assertCodexModelPolicy` refuses `gpt-6-astra` unless the operation is listed in `AI_CODEX_ASTRA_OPERATIONS`; routine operations use `gpt-6.1-sol` |
-| No duplicate decisions | provider is stateless; the sink dedupes by `symbol:side:time-bucket` and by hourly budget |
+| No duplicate decisions | provider is stateless; the sink dedupes by `symbol:side:time-bucket` and by hourly budget, and reserves both **before** the `submit()` await so concurrent `applyAnalysis()` calls cannot slip past either check |
 | Audit | transport logs duration/token counts only (never prompt or answer text); the sink emits frozen audit events (`AI_PAPER_PROPOSAL`, `AI_PAPER_DECISION`, `AI_PAPER_DECISION_REFUSED`, `AI_PAPER_SUBMIT_FAILED`) |
 | No exchange path | the transport imports no trading module; the sink imports no exchange/execution module and calls `PaperSession.submit()` only |
+| Only a real PAPER session | the sink requires the canonical PAPER session brand minted by `createPaperSession()` (an opaque token in a module-private `WeakSet`); a TESTNET/TESTNET_ONCE session, a live-capable substitute and a `mode`-claiming or `submit()`-shaped object throw at construction |
 
 One deliberate architectural exception: `test/security.test.mjs` bans process
 spawning outside the storage layer. The Codex transport is added to that
@@ -214,13 +216,57 @@ The model still cannot size: the proposal carries `symbol, side, entryPrice,
 stopLossPrice, takeProfitPrice, strategyId, confidence, timestamp` and nothing
 else; `calculatePositionSize` never sees the model's confidence.
 
+#### Review round 3, R3-1 — trusted PAPER session identity
+
+The sink used to accept any injected object with a `submit()` function, so a
+canonical TESTNET session (or a TESTNET-shaped stub) could be wired in and would
+place an authenticated order with an AI-derived proposal. It now requires the
+*canonical* PAPER session, identified at construction:
+
+- `createPaperSession()` mints a per-session opaque token into a module-private
+  `WeakSet` and stores it under a module-private `Symbol`
+  (`src/session/paper-session-identity.mjs`), before the session is frozen;
+- `createPaperDecisionSink()` verifies that token (`assertCanonicalPaperSession`)
+  and throws `ConfigError` otherwise — before any submission can be attempted;
+- a `mode: 'PAPER'` claim, a `submit()` shape and a canonical TESTNET/TESTNET_ONCE
+  session are all refused, and nothing outside the PAPER factory can mint a token.
+
+Tests that need a recording session now *derive* the double from a genuine PAPER
+session with `Object.create(genuineSession, { submit })`: the brand is inherited,
+so the invariant is not weakened for tests, and a double cannot be built without a
+real PAPER session behind it.
+
+#### Review round 3, R3-2 — atomic concurrent decision admission
+
+The budget and duplicate checks were made, then the submission was awaited, and
+only *afterwards* were the decision key and the budget slot recorded. Two
+concurrent `applyAnalysis()` calls therefore both passed both checks and both
+submitted. The checks and the reservation are now one synchronous block with no
+`await` in it, so the second caller always observes the first caller's
+reservation.
+
+Failed or ambiguous submissions are handled fail-closed: a throwing `submit()`
+keeps its budget slot and its decision key (the failure is audited with
+`reservationRetained: true`), because the sink cannot distinguish "refused before
+doing anything" from "may have filled and then failed to report". Releasing the
+reservation could turn that uncertainty into a duplicate position; keeping it
+costs at most one missed trade. `stats()` reports `admittedInWindow` (and keeps
+`submittedInWindow` under its old name).
+
+**Residual limitations (not fixed here, by design — planned B6/B7):** the decision
+key window and the hourly budget are in-memory, so a process restart forgets
+both; duplicate suppression and the budget are therefore *not* exactly-once
+guarantees across restarts, and there is still no continuous scheduler, no crash
+recovery and no durable kill switch. Durable decision identity and a persistent
+budget belong to B6/B7.
+
 ### 2.4 Tests
 
-`npm test` on this branch: **988 tests, 984 pass, 3 fail, 1 skipped**. The three
+`npm test` on this branch: **1001 tests, 997 pass, 3 fail, 1 skipped**. The three
 failures are the pre-existing B4 prompt-contract tests on `main`
 (`telegram-guard` G-5, `telegram-ideas` S-5, `telegram-monitor` prompt versions)
-— unchanged, not weakened. Baseline at `613b2a17` with dependencies installed:
-938 tests, 934 pass, the same three failures.
+— unchanged, not weakened. Measured baseline at `e2ea04df` with dependencies
+installed: 991 tests, 987 pass, the same three failures, 1 skipped.
 
 New tests (+50):
 
@@ -229,7 +275,7 @@ New tests (+50):
 | `test/codex-cli-transport.test.mjs` | 12 | fixed argv/no shell/stdin prompt, schema file, env allowlist, timeout+SIGKILL, single-flight, budget window, malformed requests, sanitized failures, CLI error events, JSONL parsing |
 | `test/codex-provider.test.mjs` | 14 | valid answer → `AIAnalysis`, non-JSON, schema violation, out-of-range confidence, transport failure, throwing transport, Astra policy, unknown model/operation, wiring errors, config defaults, env filtering |
 | `test/codex-routing.test.mjs` | 11 | closed provider enums, profile/manifest/registry acceptance and refusals, `cli://codex` sentinel rules, resolver, factory (disabled/enabled/Astra/profile-mismatch), HTTP provider still needs a key |
-| `test/paper-decision-sink.test.mjs` | 13 | disabled by default, LONG/SHORT geometry, ATR clamping, neutral/low-confidence/unusable refusals, stale market (B5), duplicate suppression, budget, throwing session, end-to-end PAPER fill, Risk Engine still rejects |
+| `test/paper-decision-sink.test.mjs` | 23 | disabled by default, LONG/SHORT geometry, ATR clamping, neutral/low-confidence/unusable refusals, stale market (B5), duplicate suppression, budget, throwing session, end-to-end PAPER fill, Risk Engine still rejects; **R3-1** — canonical PAPER session accepted, TESTNET and TESTNET_ONCE sessions, a `mode: 'PAPER'` impostor and a TESTNET-shaped stub rejected with zero `submit()` calls and zero exchange requests; **R3-2** — simultaneous identical decisions submit once, concurrent distinct decisions cannot exceed the budget, a delayed submission cannot bypass dedupe, a throwing submission keeps its reservation |
 
 Plus `test/security.test.mjs` gained the compensating assertions above (24/24
 pass).

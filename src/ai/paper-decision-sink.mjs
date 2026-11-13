@@ -14,23 +14,42 @@
  *                                            virtual PAPER fill
  *
  * SAFETY PROPERTIES (asserted by tests):
- *   - PAPER only. The module imports the paper session by injection and no
- *     exchange, order or signing module at all, so an AI decision has no path to
- *     a real order;
+ *   - PAPER only, and it proves it. The injected session must be the *canonical*
+ *     PAPER session — the one branded at construction by `createPaperSession()`
+ *     (`session/paper-session-identity`). A `submit()`-shaped object, a TESTNET
+ *     or TESTNET_ONCE session and a live-capable substitute are rejected before
+ *     any submission, and nothing else can manufacture the brand. The module
+ *     imports no exchange, order or signing module at all, so an AI decision has
+ *     no path to a real order;
  *   - the model never sizes: `quantity`/`leverage` are not in the proposal;
  *     stop distance is a deterministic function of the market snapshot (ATR when
  *     present, a bounded fraction of price otherwise);
  *   - disabled by default (`enabled: false`) and additionally bounded by a
  *     per-hour decision budget and a duplicate-decision window;
+ *   - admission is atomic: the budget slot and the decision key are reserved in
+ *     one synchronous block *before* the `submit()` await, so concurrent
+ *     `applyAnalysis()` calls cannot both pass the same checks (R3-2). A
+ *     reservation is never released on a failed or ambiguous submission — an
+ *     uncertain execution must not be retried as a new trade;
  *   - stale market data never trades (B5). The gate sits here, at the loop
  *     boundary, because the PAPER session deliberately does not own staleness;
  *   - an unusable outcome (`ok: false`), a `NEUTRAL` bias or a confidence below
  *     the configured floor is NO TRADE — the sink never invents a proposal.
  *
+ * RESIDUAL LIMITATIONS (deliberately out of scope here — planned B6/B7 work):
+ *   - the decision key window and the hourly budget are in-memory. A process
+ *     restart forgets both, so duplicate suppression and the budget are NOT
+ *     exactly-once guarantees across restarts. Durable decision identity and a
+ *     persistent budget belong to B6/B7;
+ *   - there is no continuous scheduler calling `applyAnalysis()`; this sink does
+ *     not become one, and it does not provide crash recovery or a durable kill
+ *     switch. The kill switch remains the PAPER session's / Risk Engine's.
+ *
  * @module ai/paper-decision-sink
  */
 import { ConfigError } from '../config/config-error.mjs';
 import { silentLogger } from '../util/logger.mjs';
+import { assertCanonicalPaperSession } from '../session/paper-session-identity.mjs';
 
 /** Reason codes owned by the sink (the Risk Engine owns its own). */
 export const SINK_REASON = Object.freeze({
@@ -123,7 +142,8 @@ export function buildProposalFromAnalysis(input) {
 
 /**
  * @typedef {object} PaperDecisionSinkOptions
- * @property {{ submit: (input: object) => Promise<object> }} paperSession PAPER session (never a live adapter)
+ * @property {object} paperSession the session returned by `createPaperSession()` — the canonical,
+ *   branded PAPER session. TESTNET/TESTNET_ONCE sessions and `submit()`-shaped objects are rejected.
  * @property {boolean} [enabled] default false — production AI dispatch is opt-in
  * @property {number} [stalenessMs]
  * @property {number} [dedupeWindowMs]
@@ -144,7 +164,13 @@ export function createPaperDecisionSink(options) {
     throw new ConfigError('createPaperDecisionSink requires an options object');
   }
   const paperSession = options.paperSession;
-  if (paperSession === null || typeof paperSession !== 'object' || typeof paperSession.submit !== 'function') {
+  // R3-1 — identity, not shape. A canonical TESTNET/TESTNET_ONCE session, a
+  // live-capable substitute and any hand-rolled `submit()` object are refused
+  // here, at construction, so they can never receive a single submission. The
+  // brand is minted by `createPaperSession()` and the session is frozen, so this
+  // one check holds for the lifetime of the sink.
+  assertCanonicalPaperSession(paperSession, { field: 'paperSession', owner: 'paper decision sink' });
+  if (typeof /** @type {any} */ (paperSession).submit !== 'function') {
     throw new ConfigError('paper decision sink requires a PAPER session with submit()', { field: 'paperSession' });
   }
   const enabled = options.enabled === undefined ? DEFAULTS.enabled : options.enabled;
@@ -188,10 +214,34 @@ export function createPaperDecisionSink(options) {
   const logger = options.logger ?? silentLogger;
   const audit = typeof options.audit === 'function' ? options.audit : null;
 
-  /** @type {number[]} timestamps of decisions actually submitted */
-  const submittedAt = [];
-  /** @type {Map<string, number>} decision key → submission timestamp */
+  /**
+   * Timestamps of decisions that have been *admitted* (reserved), including
+   * submissions that failed after admission. A slot is never handed back.
+   * @type {number[]}
+   */
+  const reservations = [];
+  /** @type {Map<string, number>} decision key → admission timestamp */
   const lastKeyAt = new Map();
+
+  /**
+   * Drop admissions that have fallen out of the trailing hour.
+   * @param {number} nowMs
+   */
+  function pruneAdmissionWindow(nowMs) {
+    const windowStart = nowMs - 3600000;
+    while (reservations.length > 0 && reservations[0] <= windowStart) reservations.shift();
+  }
+
+  /**
+   * Keep the dedupe map from growing without bound in a long-running loop.
+   * @param {number} nowMs
+   */
+  function pruneDecisionKeys(nowMs) {
+    if (lastKeyAt.size <= 256) return;
+    for (const [entryKey, at] of lastKeyAt) {
+      if (nowMs - at >= dedupeWindowMs) lastKeyAt.delete(entryKey);
+    }
+  }
 
   /**
    * @param {object} event
@@ -264,11 +314,18 @@ export function createPaperDecisionSink(options) {
       return refuse(SINK_REASON.MARKET_UNAVAILABLE, { symbol: market.symbol });
     }
 
+    // ── Atomic admission (R3-2) ───────────────────────────────────────────────
+    // Everything from `nowMs` down to the reservation below is synchronous: no
+    // `await`, no user callback that could yield the event loop. Two concurrent
+    // `applyAnalysis()` calls therefore cannot interleave between "is this
+    // decision admissible?" and "record that it is taken" — the second one sees
+    // the first one's reservation and refuses. Checking the budget and the
+    // decision key first and recording them *after* the submission is what let
+    // simultaneous decisions both pass and both submit.
     const nowMs = clock();
-    const windowStart = nowMs - 3600000;
-    while (submittedAt.length > 0 && submittedAt[0] <= windowStart) submittedAt.shift();
-    if (submittedAt.length >= maxDecisionsPerHour) {
-      return refuse(SINK_REASON.BUDGET_EXHAUSTED, { maxDecisionsPerHour });
+    pruneAdmissionWindow(nowMs);
+    if (reservations.length >= maxDecisionsPerHour) {
+      return refuse(SINK_REASON.BUDGET_EXHAUSTED, { maxDecisionsPerHour, admittedInWindow: reservations.length });
     }
 
     // Duplicate suppression: the same instrument, bias and time bucket must not
@@ -289,6 +346,13 @@ export function createPaperDecisionSink(options) {
       strategyId,
     });
 
+    // Reserve the budget slot *and* the decision key, in the same synchronous
+    // step as the checks above and before the asynchronous boundary. From here
+    // the decision is admitted, and admission is not reversible.
+    reservations.push(nowMs);
+    lastKeyAt.set(key, nowMs);
+    pruneDecisionKeys(nowMs);
+
     record({
       event: 'AI_PAPER_PROPOSAL',
       symbol: proposal.symbol,
@@ -306,10 +370,19 @@ export function createPaperDecisionSink(options) {
       riskOutcome = await paperSession.submit({ proposal, market });
     } catch (error) {
       // Fail closed: a throwing session is a refusal, never a silent pass.
+      //
+      // The reservation is deliberately NOT released. A throwing submission is
+      // an *ambiguous* one — the sink cannot tell "refused before doing anything"
+      // from "may have filled and then failed to report". Releasing the slot or
+      // the decision key could let that uncertainty be retried as a brand-new
+      // trade, so both stay consumed until the dedupe window and the hourly
+      // budget expire on their own. The cost of being wrong that way is a missed
+      // trade; the cost of being wrong the other way is a duplicate position.
       record({
         event: 'AI_PAPER_SUBMIT_FAILED',
         symbol: proposal.symbol,
         error: error instanceof Error ? error.message : String(error),
+        reservationRetained: true,
       });
       return Object.freeze({
         submitted: false,
@@ -317,15 +390,6 @@ export function createPaperDecisionSink(options) {
         proposal,
         riskOutcome: null,
       });
-    }
-
-    submittedAt.push(nowMs);
-    lastKeyAt.set(key, nowMs);
-    // Keep the dedupe map from growing without bound in a long-running loop.
-    if (lastKeyAt.size > 256) {
-      for (const [entryKey, at] of lastKeyAt) {
-        if (nowMs - at >= dedupeWindowMs) lastKeyAt.delete(entryKey);
-      }
     }
 
     const reasonCode = riskOutcome?.reasonCode ?? 'UNKNOWN';
@@ -349,9 +413,16 @@ export function createPaperDecisionSink(options) {
   return Object.freeze({
     applyAnalysis,
     enabled: () => enabled,
+    /**
+     * Admission accounting. `admittedInWindow` counts decisions whose budget slot
+     * was reserved in the trailing hour — including any whose submission later
+     * failed, because a reservation is never released (see `applyAnalysis`).
+     * `submittedInWindow` is kept as the same number under its original name.
+     */
     stats: () =>
       Object.freeze({
-        submittedInWindow: submittedAt.length,
+        submittedInWindow: reservations.length,
+        admittedInWindow: reservations.length,
         maxDecisionsPerHour,
         trackedDecisionKeys: lastKeyAt.size,
       }),
