@@ -743,6 +743,62 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
 
   assert.deepEqual(inventory, expected, 'the src module set changed — review for boundary violations');
 });
+
+test('SECURITY: only the PAPER session factory can mint a PAPER session identity', () => {
+  // The AI → PAPER bridge accepts an injected session only if it is branded
+  // (R3-1). The brand is only worth anything if exactly one module can mint it,
+  // so minting is pinned to the session factory by source inspection — a second
+  // minter, or a consumer that reaches the factory to build one, would reopen the
+  // hole this invariant exists to close.
+  const identityModule = 'src/session/paper-session-identity.mjs';
+  const factory = 'src/session/paper-session.mjs';
+  const allowedMinters = [identityModule, factory];
+
+  for (const file of allModules) {
+    const rel = relative(projectRoot, file);
+    if (allowedMinters.includes(rel)) continue;
+    assert.ok(
+      !source(file).includes('mintPaperSessionIdentity'),
+      `${rel} must not mint a PAPER session identity — only ${factory} may`,
+    );
+  }
+
+  assert.ok(
+    importSpecifiers(resolve(projectRoot, factory)).includes('./paper-session-identity.mjs'),
+    'the PAPER session factory mints its identity through the identity module',
+  );
+
+  // The AI path verifies the brand; it must not be able to build a session (the
+  // factory would pull the execution layer into the AI module graph).
+  const sinkRel = 'src/ai/paper-decision-sink.mjs';
+  const forbiddenForSink = [
+    '../session/paper-session.mjs',
+    '../session/index.mjs',
+    '../session/trading-session.mjs',
+    '../session/testnet-session.mjs',
+    '../risk/',
+    '../execution/',
+    '../reconciliation/',
+    '../state/',
+    '../telegram/',
+    '../adapters/bybit/',
+    '../testnet/',
+  ];
+  const sinkSpecs = importSpecifiers(resolve(projectRoot, sinkRel));
+  assert.ok(
+    sinkSpecs.includes('../session/paper-session-identity.mjs'),
+    'the sink verifies the PAPER session identity',
+  );
+  for (const spec of sinkSpecs) {
+    for (const prefix of forbiddenForSink) {
+      assert.ok(
+        !spec.startsWith(prefix),
+        `${sinkRel} must not import ${spec} — the AI path stays outside the trading boundary`,
+      );
+    }
+  }
+});
+
 test('SECURITY: every documented env variable is actually read by the config layer', () => {
   // A documented-but-unread variable is worse than a missing one: the operator
   // sets it, sees no error, and silently gets a default. This test ties
