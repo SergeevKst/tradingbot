@@ -4,9 +4,11 @@ import { loadDemoConfig, DEMO_REST_BASE_URL } from '../src/config/demo.mjs';
 import { createBybitDemoRestClient } from '../src/demo/rest-client.mjs';
 import { createDemoExecutionAdapter } from '../src/execution/demo-adapter.mjs';
 
-test('DEMO config requires explicit flag and rejects live host', () => {
+test('DEMO config requires explicit flag and rejects every non-demo Bybit host', () => {
   assert.throws(() => loadDemoConfig({ BYBIT_DEMO_API_KEY: 'k', BYBIT_DEMO_API_SECRET: 's' }));
   assert.throws(() => loadDemoConfig({ BYBIT_DEMO: 'true', BYBIT_DEMO_API_KEY: 'k', BYBIT_DEMO_API_SECRET: 's', URL: 'https://api.bybit.com' }));
+  assert.throws(() => loadDemoConfig({ BYBIT_DEMO: 'true', BYBIT_DEMO_API_KEY: 'k', BYBIT_DEMO_API_SECRET: 's', URL: 'https://api-testnet.bybit.com' }), /non-demo Bybit hostnames/);
+  assert.throws(() => loadDemoConfig({ BYBIT_DEMO: 'true', BYBIT_DEMO_API_KEY: 'k', BYBIT_DEMO_API_SECRET: 's', SOCKET_URL: 'wss://stream-testnet.bybit.com/v5/private' }), /non-demo Bybit hostnames/);
   assert.equal(loadDemoConfig({ BYBIT_DEMO: 'true', BYBIT_DEMO_API_KEY: 'k', BYBIT_DEMO_API_SECRET: 's' }).restBaseUrl, DEMO_REST_BASE_URL);
 });
 

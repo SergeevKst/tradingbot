@@ -9,7 +9,15 @@ export const DEMO_SYMBOL = 'BTCUSDT';
 
 function assertNoLiveSettings(env) {
   if (parseBoolean(env.BYBIT_LIVE_ENABLED, { field: 'BYBIT_LIVE_ENABLED', fallback: false })) throw new ConfigError('Bybit Demo refuses BYBIT_LIVE_ENABLED=true. LIVE trading is permanently disabled.', { field: 'BYBIT_LIVE_ENABLED' });
-  for (const [field, value] of Object.entries(env)) if (typeof value === 'string' && /(^|[.:/])api\.bybit\.com([/:]|$)|stream\.bybit\.com/i.test(value)) throw new ConfigError('Bybit Demo refuses a mainnet hostname in configuration.', { field });
+  for (const [field, value] of Object.entries(env)) {
+    if (typeof value !== 'string') continue;
+    for (const match of value.matchAll(/(?:https?|wss?):\/\/([^/:\s]+)/gi)) {
+      const host = match[1].toLowerCase();
+      if (host.endsWith('.bybit.com') && host !== 'api-demo.bybit.com' && host !== 'stream-demo.bybit.com') {
+        throw new ConfigError('Bybit Demo refuses non-demo Bybit hostnames in configuration.', { field });
+      }
+    }
+  }
 }
 
 export function loadDemoCredentials(env = process.env) {
