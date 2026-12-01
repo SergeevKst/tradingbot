@@ -135,9 +135,12 @@ function parseModelReport(response) {
  * Run one stateless review. `transport` is injected: this module never loads a
  * provider or credentials and production composition must supply a reviewed seam.
  */
-export async function runAudit({ journalPath, proposalsDir, transport, since = null, symbol = null, now = () => new Date().toISOString(), idFactory = randomUUID, engineStateDirs = [] }) {
+export async function runAudit({ journalPath, proposalsDir, transport, since = null, symbol = null, now = () => new Date().toISOString(), idFactory = randomUUID, engineStateDirs = [], activeRelease = null }) {
   if (typeof journalPath !== 'string' || journalPath === '') fail('a journal path is required');
   if (!transport || typeof transport.complete !== 'function') fail('a one-shot injected transport is required');
+  if (activeRelease !== null && (!Number.isSafeInteger(activeRelease.version) || activeRelease.version < 1)) {
+    fail('active release metadata has an invalid version');
+  }
   let journal;
   try {
     const stat = await fs.lstat(journalPath);
@@ -159,8 +162,8 @@ export async function runAudit({ journalPath, proposalsDir, transport, since = n
   const report = Object.freeze({ id: auditId, createdAt, snapshot, findings: model.findings, proposalIds: [] });
   const proposalRecords = model.proposals.map((proposal, index) => ({
     id: `${auditId}-${index + 1}`,
-    version: 1,
-    parentVersion: null,
+    version: activeRelease === null ? 1 : activeRelease.version + 1,
+    parentVersion: activeRelease?.version ?? null,
     target: proposal.target,
     contentRef: proposal.contentRef,
     rationale: proposal.rationale,

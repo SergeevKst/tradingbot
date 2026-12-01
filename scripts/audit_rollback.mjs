@@ -15,7 +15,7 @@ if (!version || !values['control-dir'] || !values.descriptor || !values['transit
   // The release descriptor is explicit: version is an auditable owner intent,
   // never a "latest" lookup. ai_release enforces generation fencing and keeps
   // previous package-store objects immutable.
-  const child = spawnSync(process.execPath, ['scripts/ai_release.mjs', 'rollback', '--control-dir', path.resolve(values['control-dir']), '--descriptor', path.resolve(values.descriptor), '--transition-id', values['transition-id']], { encoding: 'utf8' });
+  const child = spawnSync(process.execPath, ['scripts/ai_release.mjs', 'rollback', '--target-version', version, '--control-dir', path.resolve(values['control-dir']), '--descriptor', path.resolve(values.descriptor), '--transition-id', values['transition-id']], { encoding: 'utf8' });
   process.stdout.write(child.stdout);
   process.stderr.write(child.stderr);
   process.exitCode = child.status ?? 1;

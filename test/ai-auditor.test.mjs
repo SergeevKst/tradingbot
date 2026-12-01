@@ -2,8 +2,23 @@ import { strict as assert } from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { runAudit, buildAuditSnapshot } from '../src/ai/auditor/auditor.mjs';
+import { activateFixture, buildReleaseFixture } from './fixtures/ai-release/factory.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const AUDIT_RUN = path.join(REPO_ROOT, 'scripts', 'audit_run.mjs');
+
+function runAuditCli(args) {
+  return spawnSync(process.execPath, [AUDIT_RUN, ...args], { encoding: 'utf8', timeout: 30000 });
+}
+
+function parseLastLine(stdout) {
+  const line = (stdout ?? '').trim().split('\n').filter(Boolean).pop() ?? '{}';
+  return JSON.parse(line);
+}
 
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'auditor-'));
@@ -117,6 +132,81 @@ test('auditor fails closed for an audit id that is not a safe filename token', a
     }),
     /safe filename token/,
   );
+});
+
+test('auditor chains proposal versions from active release metadata without mutating it', async (t) => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const activeDescriptor = path.join(f.root, 'active-release.json');
+  const activeBytes = Buffer.from('{"manifestVersion":"release-7","immutable":true}\n');
+  await fs.writeFile(activeDescriptor, activeBytes);
+  const result = await runAudit({
+    journalPath: f.journal,
+    proposalsDir: f.proposals,
+    activeRelease: { version: 7 },
+    idFactory: () => 'audit-chain',
+    transport: { complete: async () => ({ body: modelResponse }) },
+  });
+  const proposal = JSON.parse(await fs.readFile(result.proposalPaths[0], 'utf8'));
+  assert.equal(proposal.version, 8);
+  assert.equal(proposal.parentVersion, 7);
+  assert.deepEqual(await fs.readFile(activeDescriptor), activeBytes, 'creating a proposal must not alter the active release');
+});
+
+test('auditor starts the chain at version 1 without an active release and refuses fabricated versions', async (t) => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const transport = { complete: async () => ({ body: modelResponse }) };
+  const first = await runAudit({ journalPath: f.journal, proposalsDir: path.join(f.root, 'p1'), idFactory: () => 'audit-v1', transport, activeRelease: null });
+  const firstProposal = JSON.parse(await fs.readFile(first.proposalPaths[0], 'utf8'));
+  assert.equal(firstProposal.version, 1);
+  assert.equal(firstProposal.parentVersion, null);
+  for (const bad of [{ version: 0 }, { version: -3 }, { version: 1.5 }, { version: '7' }, {}]) {
+    await assert.rejects(
+      runAudit({ journalPath: f.journal, proposalsDir: path.join(f.root, 'p2'), transport, activeRelease: bad }),
+      /invalid version/,
+      `activeRelease ${JSON.stringify(bad)} must be refused, not guessed`,
+    );
+  }
+});
+
+test('audit_run chains from the real control record and refuses output inside it', async (t) => {
+  const f = await fixture();
+  const controlDir = path.join(f.root, 'control');
+  const fixtureRelease = buildReleaseFixture({ controlDir, manifestVersion: 'release-7' });
+  activateFixture(fixtureRelease);
+  const record = fixtureRelease.store.readRecord();
+  assert.equal(record.phase, 'ACTIVE');
+  const recordBefore = await fs.readFile(path.join(controlDir, 'control.json'));
+  const stub = path.join(f.root, 'stub.json');
+  await fs.writeFile(stub, modelResponse);
+
+  // Refused: writing inside the control dir (it is denied by construction).
+  const denied = runAuditCli([f.journal, '--proposals-dir', path.join(controlDir, 'out'), '--stub-response', stub, '--control-dir', controlDir]);
+  assert.notEqual(denied.status, 0, JSON.stringify({ out: denied.stdout, err: denied.stderr }));
+  assert.match(`${denied.stderr}${denied.stdout}`, /must not be inside/);
+  await assert.rejects(fs.stat(path.join(controlDir, 'out')), /ENOENT/, 'refusal creates nothing inside the control dir');
+
+  // Accepted: proposal chained from the active release version.
+  const ok = runAuditCli([f.journal, '--proposals-dir', path.join(f.root, 'proposals-cli'), '--stub-response', stub, '--control-dir', controlDir]);
+  assert.equal(ok.status, 0, JSON.stringify({ out: ok.stdout, err: ok.stderr }));
+  const result = parseLastLine(ok.stdout);
+  assert.equal(result.ok, true);
+  const proposal = JSON.parse(await fs.readFile(result.proposals[0], 'utf8'));
+  assert.equal(proposal.version, 8);
+  assert.equal(proposal.parentVersion, 7);
+  assert.deepEqual(await fs.readFile(path.join(controlDir, 'control.json')), recordBefore, 'the audit never touches the control record');
+
+  // A non-numeric active manifestVersion is refused rather than guessed.
+  const control2 = path.join(f.root, 'control2');
+  const fixture2 = buildReleaseFixture({ controlDir: control2, manifestVersion: 'release-edge' });
+  activateFixture(fixture2);
+  const stub2 = path.join(f.root, 'stub2.json');
+  await fs.writeFile(stub2, modelResponse);
+  const bad = runAuditCli([f.journal, '--proposals-dir', path.join(f.root, 'proposals-cli2'), '--stub-response', stub2, '--control-dir', control2]);
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /no numeric release version/);
+  await fs.rm(f.root, { recursive: true, force: true });
 });
 
 test('audit snapshot applies deterministic filters without raw journal fields', () => {
