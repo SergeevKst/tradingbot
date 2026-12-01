@@ -21,6 +21,7 @@ import { isAbsent, parseBoolean, parseEnum } from './parse.mjs';
 import { TRADING_MODE, isOfflineMode, isTestnetFamilyMode, resolveTradingMode } from './trading-mode.mjs';
 import { loadRiskLimits } from './risk.mjs';
 import { loadPaperConfig } from './paper.mjs';
+import { loadEngineConfig } from './engine.mjs';
 
 /** Log verbosity levels, ordered from most to least severe. */
 export const LOG_LEVEL = Object.freeze({
@@ -123,6 +124,7 @@ export function loadConfig(env = process.env) {
     bybitBaseUrl: testnet ? BYBIT_HOSTS.TESTNET : BYBIT_HOSTS.MAINNET,
     risk: loadRiskLimits(env),
     paper: loadPaperConfig(env),
+    engine: loadEngineConfig(env),
     logLevel,
     // Always false by design: the core does not read credentials.
     credentials: Object.freeze({ hasApiKey: false, hasApiSecret: false }),
