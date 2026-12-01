@@ -5,7 +5,7 @@ import { DEFAULT_ENGINE_CONFIG, loadEngineConfig } from '../src/config/engine.mj
 
 test('ENGINE_CONFIG: defaults are bounded and operator overrides are parsed', () => {
   assert.deepEqual(loadEngineConfig({}), DEFAULT_ENGINE_CONFIG);
-  assert.deepEqual(loadEngineConfig({ PAPER_ENGINE_INTERVAL_MS: '1000', PAPER_ENGINE_TOP_N: '3', PAPER_ENGINE_SNAPSHOT_MAX_AGE_MS: '2000', PAPER_ENGINE_MAX_BACKOFF_MS: '3000', PAPER_ENGINE_KILL_SWITCH_FILE: 'tmp/stop' }), { intervalMs: 1000, topN: 3, snapshotMaxAgeMs: 2000, maxBackoffMs: 3000, killSwitchFile: 'tmp/stop' });
+  assert.deepEqual(loadEngineConfig({ PAPER_ENGINE_INTERVAL_MS: '1000', PAPER_ENGINE_TOP_N: '3', PAPER_ENGINE_SNAPSHOT_MAX_AGE_MS: '2000', PAPER_ENGINE_MAX_BACKOFF_MS: '3000', PAPER_ENGINE_KILL_SWITCH_FILE: 'tmp/stop', PAPER_ENGINE_SCRIPTED_TRADER_FILE: 'tmp/sequence.json' }), { intervalMs: 1000, topN: 3, snapshotMaxAgeMs: 2000, maxBackoffMs: 3000, killSwitchFile: 'tmp/stop', scriptedTraderFile: 'tmp/sequence.json' });
 });
 
 test('ENGINE_CONFIG: rejects unsafe cadence and an empty kill-switch path', () => {
