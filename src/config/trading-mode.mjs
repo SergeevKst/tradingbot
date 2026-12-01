@@ -26,13 +26,14 @@
  */
 import { ConfigError } from './config-error.mjs';
 
-/** @typedef {'BACKTEST' | 'PAPER' | 'TESTNET' | 'TESTNET_ONCE' | 'LIVE'} TradingModeName */
+/** @typedef {'BACKTEST' | 'PAPER' | 'TESTNET' | 'TESTNET_ONCE' | 'DEMO' | 'LIVE'} TradingModeName */
 
 export const TRADING_MODE = Object.freeze({
   BACKTEST: 'BACKTEST',
   PAPER: 'PAPER',
   TESTNET: 'TESTNET',
   TESTNET_ONCE: 'TESTNET_ONCE',
+  DEMO: 'DEMO',
   LIVE: 'LIVE',
 });
 

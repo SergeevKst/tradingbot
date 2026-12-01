@@ -194,7 +194,7 @@ test('SECURITY: the core never calls Bybit trading endpoints', () => {
   // src/telegram is the operational Telegram bot layer, not the trading core.
   const coreModules = allModules.filter((file) => {
     const rel = relative(projectRoot, file);
-    return !rel.startsWith('src/testnet/') && !rel.startsWith('src/telegram/');
+    return !rel.startsWith('src/testnet/') && !rel.startsWith('src/demo/') && !rel.startsWith('src/telegram/');
   });
 
   for (const file of coreModules) {
@@ -212,7 +212,7 @@ test('SECURITY: authenticated order endpoints exist only inside the testnet laye
   // quietly reintroducing one.
   for (const file of allModules) {
     const rel = relative(projectRoot, file);
-    if (rel.startsWith('src/testnet/')) continue;
+    if (rel.startsWith('src/testnet/') || rel.startsWith('src/demo/')) continue;
     if (rel.startsWith('src/telegram/')) continue;
     const text = source(file);
     for (const endpoint of ['/v5/order/create', '/v5/order/cancel', '/v5/order/amend']) {
@@ -476,7 +476,7 @@ test('SECURITY: the paper execution layer cannot import a Bybit write client', (
     }
     // The forbidden write operations may only be *named* in the module that
     // declares them as forbidden.
-    if (!rel.endsWith('execution-adapter.mjs')) {
+    if (!rel.endsWith('execution-adapter.mjs') && !rel.endsWith('demo-adapter.mjs')) {
       for (const operation of [
         'createOrder',
         'batchCreateOrders',
@@ -760,6 +760,8 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/util/logger.mjs',
   ].sort();
 
+  expected.push('src/config/demo.mjs', 'src/demo/endpoints.mjs', 'src/demo/rest-client.mjs', 'src/execution/demo-adapter.mjs', 'src/session/demo-session-v2.mjs');
+  expected.sort();
   assert.deepEqual(inventory, expected, 'the src module set changed — review for boundary violations');
 });
 

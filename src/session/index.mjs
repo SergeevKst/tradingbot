@@ -5,6 +5,7 @@
  */
 export * from './paper-session.mjs';
 export * from './testnet-session.mjs';
+export * from './demo-session-v2.mjs';
 export * from './trading-session.mjs';
 export * from './recovery-session.mjs';
 // `session/live-session.mjs` is deliberately NOT re-exported here: importing this
