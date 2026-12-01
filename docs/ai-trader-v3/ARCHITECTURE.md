@@ -114,7 +114,7 @@ Stages B–D.
 | Reconciliation / idempotency | `src/reconciliation/*` | reuse |
 | AI transport (subscription, no API key) | `src/providers/codex/codex-cli-transport.mjs` | reuse |
 | AI provider swap via config | `src/config/codex.mjs`, `src/ai/core-ai-composition.mjs`, `src/ai/operation-profiles.mjs` | extend |
-| Trader decision contract (8 actions + plan) | `src/ai/interface.mjs` yields `AIAnalysis` (bias/confidence/evidence) | extend |
+| Trader decision contract (8 actions + plan) | `src/ai/trader-contract.mjs`, `src/ai/trade-plan.mjs` (built in B1) | extend |
 | AI→session bridge admission pattern | `src/ai/paper-decision-sink.mjs` + `src/session/paper-session-identity*.mjs` | extend |
 | SL/TP management | `paper-execution-adapter.mjs` stop/target handling, `modifyPositionProtection` | reuse |
 | Trailing stop | `src/telegram/trailing.mjs` (pure, not engine-wired) | extend |
@@ -123,7 +123,7 @@ Stages B–D.
 | Skill runtime (bounded, fail-closed) | `src/ai/skills/runtime.mjs`, `skills/trading.*/1.0.0/*` | extend |
 | Skill/prompt versioning with rollback | `src/ai/skills/package-store.mjs`, `src/ai/coordination/release-state.mjs`, `generation-guard.mjs` | extend |
 | Auditor (journal review, owner-triggered) | none; journal + skill runtime are the inputs | missing |
-| Per-decision token/cost metering | `turn.completed` usage surfaced by the Codex transport | extend |
+| Per-decision token/cost metering | `turn.completed` usage surfaced by the Codex transport, journaled by `src/ai/trader-decision-service.mjs` (built in B1) | extend |
 | LIVE gate (must stay closed) | `src/safety/live-gate.mjs`, `src/config/live.mjs`, `TRADING_MODE.LIVE` | reuse |
 
 ## 8. Bybit Demo gaps (Stage C input, nothing implemented here)
@@ -175,3 +175,74 @@ Auditor-proposed skill changes.
 - PR #7 (`Codex provider + AI→PAPER sink`) stays a draft PR and is the source of
   the AI transport and admission pattern; it is not merged without owner
   permission.
+
+## 11. Stage B1 record (implemented 2026-12-01, PAPER/mock only)
+
+Built on `tradingbot/ai-trader-v3`; no scheduler, no order path, no live
+inference. Everything below is exercised only against mock providers and offline
+fixtures.
+
+| Element | Module | What it owns |
+|---|---|---|
+| Decision contract | `src/ai/trader-contract.mjs` | 8 actions, closed field set, per-action requirements, price geometry, condition vocabulary, versioned pin, strict parse, stamped finalization |
+| Trade-plan evaluators | `src/ai/trade-plan.mjs` | fee-aware break-even, trailing, partial close, time stop, invalidation/re-evaluation conditions — all pure |
+| Indicator summaries | `src/ai/indicators.mjs` | EMA/RSI/ATR/series summary (null, never a default, when history is short) |
+| Compact context | `src/ai/trader-context.mjs` | ranked TOP-N, per-timeframe summary, instrument precision, byte cap with a deterministic reduction ladder, content-addressed `snapshot_id` |
+| Prompt assembly | `src/ai/trader-prompt.mjs` | role + bounded Skills in the system message; snapshot + position state in the user payload; no history |
+| Provider seam + telemetry | `src/ai/trader-decision-service.mjs` | one call path, strict parse → contract → snapshot binding, per-decision cost record |
+| Config | `src/config/codex.mjs` (`loadTraderProviderConfig`) | `AI_TRADER_*`, disabled by default, model pinned to the reviewed catalog |
+| Journal | `src/state/journal.mjs` | allowlist extended with `AI_DECISION_CALL`, `AI_DECISION_ACCEPTED`, `AI_DECISION_REJECTED`, `TRADE_PLAN_ACTION`, `TRADE_PLAN_REEVALUATE` |
+
+Decisions taken where this document left room, and why:
+
+1. **The Trader proposes prices; the engine still decides.** §3 says the model
+   "never sizes a position and never prices an order", while the Stage B card
+   requires entry/stop/target/leverage/size-request. Resolution: those fields are
+   *requests* — validated for internal geometry and sanity bounds here, and still
+   subject to Risk Engine approval, instrument-precision rounding and execution
+   checks later. There is no `quantity` field and no order id anywhere in the
+   contract, so the model cannot state a size. This is a deliberate, recorded
+   reading of §3, not a relaxation of it.
+2. **Plan triggers are expressed in R, not percent.** Break-even, trailing
+   activation and partial-close triggers are multiples of the trade's own initial
+   risk (`|entry − initial SL|`). R is scale-free across instruments, computable
+   from data the engine already has, and cannot drift when price changes.
+   Fee-aware break-even is exact and analytic rather than iterative:
+   `P = entry·(1+fee_in)/(1−fee_out)` for a long, mirrored for a short.
+3. **Conditions reference only indicators the context actually carries**
+   (`RSI_14`, `ATR_PCT`, `EMA_TREND`). ADX was dropped from the vocabulary
+   because no existing data path computes it; a condition that can never be
+   evaluated is worse than an absent one.
+4. **A trade plan belongs to an entry only.** A non-entry action must not carry a
+   `trade_plan`: the running plan stands until a new entry replaces it. This
+   keeps "one lifecycle, one plan" true by construction.
+5. **Telemetry cost keys are `cost.input` / `cost.output` with `unit: "tokens"`.**
+   The journal's defensive redaction matches any key containing "token" and would
+   replace measured token counts with `[REDACTED]`. The filter was left untouched
+   (weakening it to accommodate a log field is not a trade worth making); the
+   shape was chosen so the measurement survives it.
+6. **`snapshot_id` is content-addressed plus timestamped**, and the model must
+   echo it. A mismatch is refused (`SNAPSHOT_MISMATCH`), so a decision cannot be
+   applied to market data it did not see — the binding §3 implies but does not
+   spell out.
+7. **Instrument precision travels in the context.** Not strictly §5's "numeric
+   snapshot", but B2/C must round prices and sizes to `tick_size`/`qty_step`, and
+   a model told the limits proposes fewer impossible orders.
+
+Open items B2 must pick up (deliberately NOT done here):
+
+- **No scheduler/loop**: nothing calls `decide()` or `evaluateTradePlan()` yet.
+- **No execution wiring**: an accepted decision is not applied to the PAPER
+  session. `src/ai/paper-decision-sink.mjs` still speaks the old
+  `AIAnalysis` shape; B2 must map `ENTER_*`/`UPDATE_*`/`PARTIAL_CLOSE`/`CLOSE`
+  onto the session's admission path (or replace the sink) and prove the Risk
+  Engine still gates every entry.
+- **Plan state is not persisted**: `evaluateTradePlan` returns `next_state` and
+  `fired_keys`, but nothing stores them. Durable plan state + flushed trigger
+  keys are required for restart recovery (a replayed journal must not re-emit
+  protective actions or re-trigger decisions already taken).
+- **Budgets are per-process**: the Trader-layer hourly budget and the transport's
+  window are in-memory, exactly like the existing sink's admission accounting.
+- **`TRADE_PLAN_ACTION` / `TRADE_PLAN_REEVALUATE` are defined but unwritten**:
+  the events exist so B2 can journal them without another allowlist change.
+
