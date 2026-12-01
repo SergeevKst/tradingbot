@@ -86,6 +86,9 @@ export function createTradingEngine(options) {
   const session = options.session;
   const now = options.now ?? (() => Date.now());
   const journal = options.journal ?? session.journal ?? null;
+  if (session.mode === 'DEMO' && (!journal || typeof journal.record !== 'function' || typeof journal.read !== 'function')) {
+    throw new ConfigError('DEMO trading engine requires a durable journal with record() and read()', { field: 'journal' });
+  }
   const logger = options.logger ?? { warn() {}, info() {}, error() {} };
   const maxSnapshotAgeMs = options.maxSnapshotAgeMs ?? 30_000;
   const minSnapshots = options.minSnapshots ?? 1;

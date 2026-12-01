@@ -1,0 +1,44 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { createTradingEngine } from '../src/ai/trading-engine.mjs';
+import { createDemoSession } from '../src/session/demo-session-v2.mjs';
+
+test('DEMO engine journals an entry reservation before submit and releases it when the kill switch races', async () => {
+  const events = [];
+  let submitted = 0;
+  let session;
+  const journal = {
+    async record(event) {
+      events.push(event);
+      if (event.metadata.kind === 'ENTRY_DEDUPE') await session.engageKillSwitch('race');
+    },
+    async read() { return { events }; },
+  };
+  const adapter = {
+    kind: () => 'DEMO', canPlaceRealOrders: false,
+    openPosition: async () => { submitted += 1; return { ok: true }; },
+    closePosition: async () => ({ ok: true }), modifyPositionProtection: async () => ({ ok: true }),
+    getAccountState: async () => ({ equityUsd: 340, availableBalanceUsd: 340, dailyRealizedPnlUsd: 0, peakEquityUsd: 340, openPositions: [], openOrders: [], tradesToday: 0, tradedSymbolsToday: [] }),
+    getPosition: async () => null, getOpenPositions: async () => [], onMarketUpdate: async () => ({ closed: [], updated: 0 }),
+  };
+  session = await createDemoSession({ adapter, journal });
+  const decision = { decision_id: 'demo-race', symbol: 'BTCUSDT', hypothesis: 'journal-before-submit', action: 'ENTER_LONG', entry_price: 100, stop_loss: 99, take_profit: 104, confidence: 0.8, trade_plan: { breakeven: { enabled: false }, trailing: { enabled: false }, partial_close: { enabled: false }, max_hold_minutes: 1 }, invalidation_conditions: [], reevaluation_triggers: [] };
+  const snapshot = { symbol: 'BTCUSDT', timestamp: new Date(1_767_225_600_000).toISOString(), markPrice: 100, lastPrice: 100 };
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => 1_767_225_600_000 });
+
+  await engine.recover();
+  assert.equal((await engine.cycle()).entry.status, 'KILL_SWITCH');
+  assert.equal(submitted, 0, 'no Demo order may cross the admission boundary after the reservation await');
+  assert.deepEqual(events.map((event) => [event.reason, event.metadata.kind]), [
+    ['ENTRY_DEDUPE', 'ENTRY_DEDUPE'],
+    ['KILL_SWITCH', 'ENTRY_DEDUPE_RELEASED'],
+  ]);
+  const restarted = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => 1_767_225_600_000 });
+  assert.equal((await restarted.recover()).entries, 0, 'the durable release leaves no phantom reservation after restart');
+});
+
+test('DEMO session and engine fail closed without a durable journal', async () => {
+  const adapter = { kind: () => 'DEMO', canPlaceRealOrders: false, openPosition: async () => ({ ok: false }), closePosition: async () => ({ ok: false }), modifyPositionProtection: async () => ({ ok: false }), getAccountState: async () => ({}), getPosition: async () => null, getOpenPositions: async () => [] };
+  await assert.rejects(createDemoSession({ adapter }), /durable journal/);
+  assert.throws(() => createTradingEngine({ session: { mode: 'DEMO' }, marketData: {}, trader: {} }), /durable journal/);
+});
