@@ -9,7 +9,7 @@
  */
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -512,6 +512,31 @@ test('TRADER SEAM: telemetry falls back to a flagged estimate when usage is abse
   assert.equal(measured.cost.input, 10);
   assert.equal(measured.cost.output, 20);
   assert.equal(measured.issues.length, 5, 'the issue list is bounded');
+});
+
+test('TRADER SEAM: the trader layer has no path to execution, session or an exchange adapter', async () => {
+  const modules = [
+    'src/ai/indicators.mjs',
+    'src/ai/trader-contract.mjs',
+    'src/ai/trade-plan.mjs',
+    'src/ai/trader-context.mjs',
+    'src/ai/trader-prompt.mjs',
+    'src/ai/trader-decision-service.mjs',
+  ];
+  const banned = ['execution/', 'session/', 'adapters/', 'testnet/', 'risk/', 'telegram/', 'reconciliation/'];
+  for (const relative of modules) {
+    const text = await readFile(join(process.cwd(), relative), 'utf8');
+    const specifiers = [...text.matchAll(/from\s+'([^']+)'/g)].map((match) => match[1]);
+    for (const specifier of specifiers) {
+      for (const token of banned) {
+        assert.equal(
+          specifier.includes(token),
+          false,
+          `${relative} must not import ${specifier} — the trader layer cannot reach execution`,
+        );
+      }
+    }
+  }
 });
 
 test('TRADER CONFIG: the trader provider is disabled by default and pinned to the reviewed catalog', () => {
