@@ -102,9 +102,9 @@ Stages B–D.
 | Public market data WS + cache | `src/adapters/bybit/websocket-client.mjs`, `src/market-data/market-data-service.mjs` | reuse |
 | M1–H4 candles | `CANDLE_INTERVALS` in `src/market/market-snapshot.mjs`, `src/normalizers/bybit-kline.mjs` | reuse |
 | Orderbook context | `src/domain/orderbook-snapshot.mjs`, `src/normalizers/bybit-orderbook.mjs` | reuse |
-| Funding / open-interest context | only `src/telegram/sentiment.mjs` (Telegram helper, ticker-derived) | extend |
-| TOP-10 dynamic universe selection | `src/market/instrument-info.mjs` + tickers; no ranking module | missing |
-| Continuous loop / scheduler | `src/index.mjs` is one-shot; `scripts/paper_smoke_run.mjs` single pass | missing |
+| Funding / open-interest context | public ticker inventory (funding/OI fields not yet normalized into context) | extend |
+| TOP-10 dynamic universe selection | `src/market/top-universe.mjs` ranks public USDT ticker turnover and loads all requested TFs atomically | built (PAPER) |
+| Continuous loop / scheduler | `scripts/paper_engine_loop.mjs` + `src/ai/trading-engine.mjs` bounded PAPER protection loop | built (PAPER; Trader disabled in operator command) |
 | Risk Engine + kill switch | `src/risk/risk-engine.mjs`, `kill-switch.mjs`, `src/config/risk.mjs` | reuse |
 | PAPER session, fills, fees, persistence | `src/session/paper-session*.mjs`, `src/execution/paper-execution-adapter.mjs`, `src/state/*` | reuse |
 | Execution port + guards | `src/execution/execution-adapter.mjs` (capability allowlist) | extend |
