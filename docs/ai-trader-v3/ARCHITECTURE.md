@@ -268,7 +268,8 @@ Decisions taken where this document left room, and why:
 
 The deterministic engine is now `src/ai/trading-engine.mjs`. It replays plan
 state and entry identities from the append-only journal before cycles begin,
-persists trigger state before every non-idempotent protective action, routes
+records a mechanical action as complete only after the PAPER session confirms
+it, routes
 entries exclusively through `PaperSession.submit()` (and therefore the Risk
 Engine), performs reduce-only partial closes, and keeps protection running when
 the provider is unavailable. A stale or incomplete ranked snapshot rejects the
@@ -285,7 +286,11 @@ locally refused estimated records remain auditable but spend zero. The engine
 writes a local refusal record before calling a provider when its durable ceiling
 is exhausted.
 
-`scripts/paper_engine_loop.mjs` remains disabled by default. An operator may
+`scripts/paper_engine_loop.mjs` runs the same `engine.run()` path tested by the
+suite: durable hourly/daily/cost caps and configured exponential backoff are
+applied by the operator command, and the file kill switch is checked both at
+cycle start and immediately before admission. It remains Trader-disabled by
+default. An operator may
 inject a JSON outcome sequence with `PAPER_ENGINE_SCRIPTED_TRADER_FILE` for an
 offline PAPER scenario; this is not a model transport and never reads model or
 exchange credentials. The injected seam is also used by tests to model outages.

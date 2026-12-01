@@ -16,11 +16,15 @@ Configuration:
 - `PAPER_ENGINE_INTERVAL_MS` — cadence; default `60000`, minimum `1000`.
 - `PAPER_ENGINE_TOP_N` — selected USDT symbols; default `10`, maximum `20`.
 - `PAPER_ENGINE_SNAPSHOT_MAX_AGE_MS` — maximum accepted snapshot age; default `30000`.
-- `PAPER_ENGINE_MAX_BACKOFF_MS` — reserved validated backoff ceiling; default `900000`.
+- `PAPER_ENGINE_MAX_BACKOFF_MS` — exponential retry ceiling for failed Trader calls; default `900000`.
+- `PAPER_ENGINE_MAX_CALLS_PER_HOUR` — durable cap on spent Trader calls; default `6`.
+- `PAPER_ENGINE_MAX_CALLS_PER_DAY` — durable cap on spent Trader calls; default `30`.
+- `PAPER_ENGINE_MAX_COST_PER_DAY` — durable cap on spent Trader token units; default `100000`.
 - `PAPER_ENGINE_KILL_SWITCH_FILE` — default `data/paper/KILL_SWITCH`.
 
 Create the kill-switch file to stop new admissions while retaining stop/target and
-plan protection:
+plan protection. The command checks it both when a cycle starts and immediately
+before handing an entry to the Risk Engine:
 
     mkdir -p data/paper && touch data/paper/KILL_SWITCH
 
