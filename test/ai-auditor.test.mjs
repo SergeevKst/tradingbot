@@ -69,6 +69,56 @@ test('auditor refuses journal/state output and redacts credential-shaped finding
   assert.equal(result.report.findings[0].text, '[REDACTED]');
 });
 
+test('auditor refuses writes into every configured engine-state directory before any fs call', async (t) => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const stateDirs = [path.join(f.root, 'engine-state-a'), path.join(f.root, 'engine-state-b')];
+  await Promise.all(stateDirs.map((dir) => fs.mkdir(dir, { recursive: true })));
+  for (const stateDir of stateDirs) {
+    await assert.rejects(
+      runAudit({ journalPath: f.journal, proposalsDir: path.join(stateDir, 'audit-output'), engineStateDirs: stateDirs, transport: { complete: async () => ({ body: modelResponse }) } }),
+      /must not be inside/,
+    );
+    assert.deepEqual(await fs.readdir(stateDir), [], 'refusal occurs before any filesystem write');
+  }
+});
+
+test('auditor fails closed for an audit id that is not a safe filename token', async (t) => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  await assert.rejects(
+    runAudit({
+      journalPath: f.journal,
+      proposalsDir: f.proposals,
+      engineStateDirs: [],
+      idFactory: () => '../../escape',
+      transport: { complete: async () => ({ body: modelResponse }) },
+    }),
+    /safe filename token/,
+  );
+  await assert.rejects(
+    runAudit({
+      journalPath: f.journal,
+      proposalsDir: f.proposals,
+      engineStateDirs: [f.root],
+      idFactory: () => 'ok-id',
+      transport: { complete: async () => ({ body: modelResponse }) },
+    }),
+    /must not be inside/,
+  );
+  assert.deepEqual(await fs.readdir(f.root), ['engine', 'proposals'], 'the root-check refusal also precedes any write');
+  await assert.rejects(
+    runAudit({
+      journalPath: f.journal,
+      proposalsDir: f.proposals,
+      engineStateDirs: [],
+      idFactory: () => 42,
+      transport: { complete: async () => ({ body: modelResponse }) },
+    }),
+    /safe filename token/,
+  );
+});
+
 test('audit snapshot applies deterministic filters without raw journal fields', () => {
   const snapshot = buildAuditSnapshot([{ timestamp: '2026-01-01T00:00:00.000Z', eventType: 'POSITION_CLOSED', symbol: 'ETHUSDT', pnl: -2, metadata: { token: 'hidden' } }], { symbol: 'BTCUSDT' });
   assert.equal(snapshot.eventCount, 0);

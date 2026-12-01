@@ -92,6 +92,24 @@ async function assertWritableProposalRoot(proposalsDir, forbiddenDirs) {
   return root;
 }
 
+/**
+ * Final containment check for every artifact the auditor writes. The root check
+ * alone is not sufficient: the audit id and proposal ids feed the filename, so
+ * each resolved artifact path is re-checked against the proposal root AND the
+ * full engine state deny-list before any filesystem call happens.
+ */
+function assertWritableArtifactPath(file, root, forbiddenDirs) {
+  const resolved = path.resolve(file);
+  if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) fail('proposal output must remain inside the proposal directory');
+  for (const forbidden of forbiddenDirs) {
+    const protectedDir = path.resolve(forbidden);
+    if (resolved === protectedDir || resolved.startsWith(`${protectedDir}${path.sep}`)) {
+      fail('proposal output must not be inside an engine journal or state directory');
+    }
+  }
+  return resolved;
+}
+
 async function writeExclusive(file, value) {
   const body = `${JSON.stringify(value)}\n`;
   if (Buffer.byteLength(body, 'utf8') > MAX_REPORT_BYTES) fail('report exceeds the bounded output size');
@@ -133,8 +151,10 @@ export async function runAudit({ journalPath, proposalsDir, transport, since = n
   const snapshot = buildAuditSnapshot(journal.events, { since, symbol });
   const response = await transport.complete({ system: 'Return strict JSON: {findings:[],proposals:[]}. Use only the supplied numeric snapshot.', user: JSON.stringify(snapshot), tools: [] });
   const model = parseModelReport(response);
-  const root = await assertWritableProposalRoot(proposalsDir, [journalPath, path.dirname(journalPath), ...engineStateDirs]);
+  const protectedDirs = [journalPath, path.dirname(journalPath), ...engineStateDirs];
+  const root = await assertWritableProposalRoot(proposalsDir, protectedDirs);
   const auditId = idFactory();
+  if (typeof auditId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(auditId)) fail('audit id must be a safe filename token');
   const createdAt = now();
   const report = Object.freeze({ id: auditId, createdAt, snapshot, findings: model.findings, proposalIds: [] });
   const proposalRecords = model.proposals.map((proposal, index) => ({
@@ -148,10 +168,11 @@ export async function runAudit({ journalPath, proposalsDir, transport, since = n
     createdAt,
   }));
   const finalReport = { ...report, proposalIds: proposalRecords.map((proposal) => proposal.id) };
-  const reportPath = path.join(root, `${auditId}.report.json`);
+  const reportPath = assertWritableArtifactPath(path.join(root, `${auditId}.report.json`), root, protectedDirs);
+  const proposalPaths = proposalRecords.map((proposal) => assertWritableArtifactPath(path.join(root, `${proposal.id}.proposal.json`), root, protectedDirs));
   await writeExclusive(reportPath, finalReport);
-  for (const proposal of proposalRecords) await writeExclusive(path.join(root, `${proposal.id}.proposal.json`), proposal);
-  return Object.freeze({ report: finalReport, reportPath, proposalPaths: proposalRecords.map((proposal) => path.join(root, `${proposal.id}.proposal.json`)) });
+  for (let index = 0; index < proposalRecords.length; index += 1) await writeExclusive(proposalPaths[index], proposalRecords[index]);
+  return Object.freeze({ report: finalReport, reportPath, proposalPaths });
 }
 
 export const AUDITOR_REDACT = redact;
