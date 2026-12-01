@@ -89,3 +89,24 @@ test('ENGINE: a partial-close plan submits a reduce-only quantity exactly once',
   assert.equal(calls.find(([kind]) => kind === 'reduce')[1].quantity, 0.4);
   assert.ok(events.some((event) => event.reason === 'PARTIAL_CLOSE'));
 });
+
+test('ENGINE: model outage backs off exponentially without stopping deterministic cycles', async () => {
+  const { session } = dependencies();
+  const delays = [];
+  let calls = 0;
+  const engine = createTradingEngine({
+    session,
+    marketData: { getSnapshots: async () => [snapshot()] },
+    trader: { decide: async () => { calls += 1; throw new Error('outage'); } },
+    now: () => NOW,
+    random: () => 0.5,
+    sleep: async (ms) => {
+      delays.push(ms);
+      if (delays.length === 3) engine.stop();
+    },
+  });
+  await engine.run({ intervalMs: 10, maxBackoffMs: 40, jitterRatio: 0 });
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [20, 40, 40]);
+  assert.equal(engine.state().running, false);
+});

@@ -73,7 +73,8 @@ export function replayTradingEngine(events) {
  * @param {{
  *  session: object, marketData: { getSnapshots: () => Promise<object[]> }, trader: { decide: Function },
  *  journal?: { record: Function }, fees?: object, now?: () => number,
- *  maxSnapshotAgeMs?: number, contextMaxSymbols?: number, logger?: object
+ *  maxSnapshotAgeMs?: number, contextMaxSymbols?: number, logger?: object,
+ *  sleep?: (ms: number) => Promise<void>, random?: () => number
  * }} options
  */
 export function createTradingEngine(options) {
@@ -86,6 +87,7 @@ export function createTradingEngine(options) {
   const plans = new Map();
   const entryKeys = new Set();
   let recovering = false;
+  let running = false;
 
   async function record(eventType, symbol, reason, metadata) {
     if (!journal?.record) return;
@@ -207,5 +209,44 @@ export function createTradingEngine(options) {
     return { status: 'OK', events, entry };
   }
 
-  return Object.freeze({ cycle, recover, executePlan, state: () => ({ plans: new Map(plans), entryKeys: new Set(entryKeys) }) });
+  /**
+   * Run a bounded-cadence entry scanner without overlapping cycles. Plan
+   * protection remains part of each cycle, while a failed model call backs off
+   * instead of creating a retry storm. The injected sleep makes this fully
+   * deterministic in tests and keeps timer ownership out of the core loop.
+   *
+   * @param {{ intervalMs: number, maxBackoffMs?: number, jitterRatio?: number }} config
+   */
+  async function run(config) {
+    const intervalMs = config?.intervalMs;
+    if (!Number.isSafeInteger(intervalMs) || intervalMs <= 0) throw new ConfigError('trading engine intervalMs must be a positive integer');
+    if (running) throw new ConfigError('trading engine is already running');
+    const maxBackoffMs = config.maxBackoffMs ?? intervalMs * 16;
+    const jitterRatio = config.jitterRatio ?? 0.1;
+    if (!Number.isSafeInteger(maxBackoffMs) || maxBackoffMs < intervalMs || !Number.isFinite(jitterRatio) || jitterRatio < 0 || jitterRatio > 1) {
+      throw new ConfigError('invalid trading engine backoff configuration');
+    }
+    const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    const random = options.random ?? Math.random;
+    let failures = 0;
+    running = true;
+    try {
+      while (running) {
+        const result = await cycle();
+        const failed = result.entry?.status === 'NO_TRADE';
+        failures = failed ? failures + 1 : 0;
+        const delay = Math.min(maxBackoffMs, intervalMs * (2 ** failures));
+        const jitter = Math.floor(delay * jitterRatio * ((random() * 2) - 1));
+        await sleep(Math.max(0, delay + jitter));
+      }
+    } finally {
+      running = false;
+    }
+  }
+
+  function stop() {
+    running = false;
+  }
+
+  return Object.freeze({ cycle, recover, executePlan, run, stop, state: () => ({ plans: new Map(plans), entryKeys: new Set(entryKeys), running }) });
 }
