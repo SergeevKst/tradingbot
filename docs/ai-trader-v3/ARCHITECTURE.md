@@ -189,7 +189,7 @@ fixtures.
 | Indicator summaries | `src/ai/indicators.mjs` | EMA/RSI/ATR/series summary (null, never a default, when history is short) |
 | Compact context | `src/ai/trader-context.mjs` | ranked TOP-N, per-timeframe summary, instrument precision, byte cap with a deterministic reduction ladder, content-addressed `snapshot_id` |
 | Prompt assembly | `src/ai/trader-prompt.mjs` | role + bounded Skills in the system message; snapshot + position state in the user payload; no history |
-| Provider seam + telemetry | `src/ai/trader-decision-service.mjs` | one call path, strict parse → contract → snapshot binding, per-decision cost record |
+| Provider seam + telemetry | `src/ai/trader-decision-service.mjs` | one call path, strict parse → contract → snapshot **and symbol** binding, per-decision cost record, context/prompt byte budgets, Trader-layer rolling-hour call budget; `createTraderDecisionServiceFromConfig` wires `AI_TRADER_*` into it |
 | Config | `src/config/codex.mjs` (`loadTraderProviderConfig`) | `AI_TRADER_*`, disabled by default, model pinned to the reviewed catalog |
 | Journal | `src/state/journal.mjs` | allowlist extended with `AI_DECISION_CALL`, `AI_DECISION_ACCEPTED`, `AI_DECISION_REJECTED`, `TRADE_PLAN_ACTION`, `TRADE_PLAN_REEVALUATE` |
 
@@ -228,10 +228,48 @@ Decisions taken where this document left room, and why:
 7. **Instrument precision travels in the context.** Not strictly §5's "numeric
    snapshot", but B2/C must round prices and sizes to `tick_size`/`qty_step`, and
    a model told the limits proposes fewer impossible orders.
+8. **A decision must name a symbol the context actually carried.** `snapshot_id`
+   binds the answer to a version of the data; the symbol binds it to a row of
+   that data. Both are checked by the seam, and an out-of-context symbol is
+   refused as `SYMBOL_NOT_IN_CONTEXT` with the cost record still written. Without
+   it, a decision about an instrument that was never sent — no candles, no
+   precision limits, no ranked universe entry, nothing the Risk Engine could
+   price — would be accepted on the strength of a correctly echoed id. That is
+   the same hole the `snapshot_id` binding exists to close.
+9. **The advertised budgets are enforced in the seam, not merely parsed.**
+   `AI_TRADER_MAX_CALLS_PER_HOUR` (default 6) is a rolling-hour window over actual
+   attempts in `trader-decision-service`; a slot is reserved synchronously
+   immediately before the call, so a locally refused attempt (over-budget
+   context or prompt) costs nothing and two concurrent `decide()` calls cannot
+   both pass the check. The transport keeps its own 30/hour window underneath,
+   so the effective ceiling is the smaller of the two.
+   `AI_TRADER_CONTEXT_MAX_BYTES` is held the same way (`CONTEXT_TOO_LARGE`
+   before a prompt is built) instead of trusting the caller to have used the
+   context builder's own cap. `createTraderDecisionServiceFromConfig` is the
+   entry point that carries a loaded config into the seam, so a setting cannot
+   be documented and then ignored.
+10. **The reduction ladder sheds detail before coverage.** The context builder
+    walks symbol count in the OUTER loop and the detail ladder (extra fields →
+    extra timeframes → instrument limits → `ema`/`trend`) inside it, so a
+    tightening cap strips per-symbol fields before it drops an instrument from
+    the ranked universe: an instrument missing from the context cannot be
+    decided on at all, a coarser summary of one can. Measured on the repository
+    fixture (10 ranked symbols, 4 timeframes): 16 KB = 10 × 4 full detail;
+    8 KB = 10 symbols on 60/240 without limits or volume; 2 KB is where the
+    symbol count starts to fall (9); 1 KB = 3. A test pins this order.
+11. **A locally refused attempt is costed as `spent: false`.** The telemetry
+    record carries `cost.spent` so a refusal that never reached the provider
+    (over-budget context/prompt, budget exhausted) cannot look like a call that
+    was paid for. Refusals write both `AI_DECISION_CALL` and
+    `AI_DECISION_REJECTED`; only a contract-valid, context-bound answer writes
+    `AI_DECISION_ACCEPTED`.
 
 Open items B2 must pick up (deliberately NOT done here):
 
-- **No scheduler/loop**: nothing calls `decide()` or `evaluateTradePlan()` yet.
+- **No scheduler/loop**: nothing calls `decide()` or `evaluateTradePlan()` yet,
+  and no running process constructs the decision service — B2's composition is
+  expected to build it through `createTraderDecisionServiceFromConfig` so the
+  configured budget and context cap are the ones in force.
 - **No execution wiring**: an accepted decision is not applied to the PAPER
   session. `src/ai/paper-decision-sink.mjs` still speaks the old
   `AIAnalysis` shape; B2 must map `ENTER_*`/`UPDATE_*`/`PARTIAL_CLOSE`/`CLOSE`
@@ -241,8 +279,11 @@ Open items B2 must pick up (deliberately NOT done here):
   `fired_keys`, but nothing stores them. Durable plan state + flushed trigger
   keys are required for restart recovery (a replayed journal must not re-emit
   protective actions or re-trigger decisions already taken).
-- **Budgets are per-process**: the Trader-layer hourly budget and the transport's
-  window are in-memory, exactly like the existing sink's admission accounting.
+- **The call budget is per-process**: the Trader-layer window and the transport's
+  window are in-memory, so a restart forgets both — exactly like the existing
+  sink's admission accounting. A process restarted in a loop could therefore
+  exceed 6 calls/hour; durable budget state belongs with durable plan state
+  (B6/B7).
 - **`TRADE_PLAN_ACTION` / `TRADE_PLAN_REEVALUATE` are defined but unwritten**:
   the events exist so B2 can journal them without another allowlist change.
 
