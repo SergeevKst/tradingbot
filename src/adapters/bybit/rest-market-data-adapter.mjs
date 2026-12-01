@@ -167,7 +167,7 @@ export function createBybitRestMarketDataAdapter(options = {}) {
     const bestBid = orderbook.bids.length > 0 ? orderbook.bids[0][0] : null;
     const bestAsk = orderbook.asks.length > 0 ? orderbook.asks[0][0] : null;
 
-    return createMarketSnapshot({
+    const snapshot = createMarketSnapshot({
       symbol: key,
       timestamp: new Date(now()).toISOString(),
       lastPrice: toFiniteNumber(row.lastPrice),
@@ -179,6 +179,15 @@ export function createBybitRestMarketDataAdapter(options = {}) {
       candleTimeframe: candles.length > 0 ? interval : null,
       candles,
       instrument,
+    });
+    // These ticker fields are public and optional. Keep an unavailable or
+    // malformed value null: context construction can represent absence without
+    // inventing sentiment data or crashing a protection cycle.
+    return Object.freeze({
+      ...snapshot,
+      fundingRate: toFiniteNumber(row.fundingRate),
+      openInterestUsd: toFiniteNumber(row.openInterestValue),
+      turnover24hUsd: toFiniteNumber(row.turnover24h),
     });
   }
 

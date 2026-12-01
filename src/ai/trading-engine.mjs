@@ -10,6 +10,7 @@ import { createJournalEvent, JOURNAL_EVENT } from '../state/journal.mjs';
 import { evaluateTradePlan, TRADE_PLAN_EVENT } from './trade-plan.mjs';
 import { buildTraderContext } from './trader-context.mjs';
 import { TRADER_ACTION } from './trader-contract.mjs';
+import { budgetRefusal, replayEngineBudget } from './engine-budget.mjs';
 
 const ENTRY_ACTIONS = new Set([TRADER_ACTION.ENTER_LONG, TRADER_ACTION.ENTER_SHORT]);
 
@@ -74,7 +75,8 @@ export function replayTradingEngine(events) {
  *  session: object, marketData: { getSnapshots: () => Promise<object[]> }, trader: { decide: Function },
  *  journal?: { record: Function }, fees?: object, now?: () => number,
  *  maxSnapshotAgeMs?: number, minSnapshots?: number, contextMaxSymbols?: number, logger?: object,
- *  sleep?: (ms: number) => Promise<void>, random?: () => number
+ *  sleep?: (ms: number) => Promise<void>, random?: () => number,
+ *  budget?: { maxCallsPerHour?: number, maxCallsPerDay?: number, maxCostPerDay?: number }
  * }} options
  */
 export function createTradingEngine(options) {
@@ -90,6 +92,7 @@ export function createTradingEngine(options) {
   }
   const plans = new Map();
   const entryKeys = new Set();
+  let budget = { hourlyCalls: 0, dailyCalls: 0, dailyCost: 0 };
   let recovering = false;
   let running = false;
 
@@ -109,8 +112,9 @@ export function createTradingEngine(options) {
     const replay = replayTradingEngine(events);
     for (const [symbol, plan] of replay.plans) plans.set(symbol, plan);
     for (const key of replay.entries) entryKeys.add(key);
+    budget = replayEngineBudget(events, now());
     recovering = false;
-    return { plans: plans.size, entries: entryKeys.size };
+    return { plans: plans.size, entries: entryKeys.size, budget: { ...budget } };
   }
 
   async function executePlan(position, snapshot) {
@@ -160,10 +164,30 @@ export function createTradingEngine(options) {
   async function askTrader(snapshots, position = null, update = false) {
     let context;
     try {
+      const refusal = budgetRefusal(budget, options.budget);
+      if (refusal !== null) {
+        await record(JOURNAL_EVENT.AI_DECISION_CALL, null, refusal, { cost: { estimated: true, spent: false, input: 0, output: 0, unit: 'tokens' }, status: refusal });
+        return { status: 'BUDGET_REFUSED', reason: refusal };
+      }
       context = buildTraderContext({ snapshots, maxSymbols: options.contextMaxSymbols ?? 10, now });
       const outcome = await options.trader.decide({ context, position });
+      // A real service journals telemetry itself; re-read on the next recovery.
+      // In-memory accounting is advanced only for a successful provider attempt.
+      if (outcome?.telemetry?.cost?.spent === true) {
+        budget = { ...budget, hourlyCalls: budget.hourlyCalls + 1, dailyCalls: budget.dailyCalls + 1, dailyCost: budget.dailyCost + Number(outcome.telemetry.cost.input ?? 0) + Number(outcome.telemetry.cost.output ?? 0) };
+      }
       if (!outcome?.ok || !outcome.decision) return { status: outcome?.status ?? 'NO_DECISION' };
       const decision = outcome.decision;
+      if (position !== null && update) {
+        if (decision.action === TRADER_ACTION.UPDATE_SL) {
+          await session.modifyPositionProtection({ symbol: position.symbol, stopLoss: decision.stop_loss });
+        } else if (decision.action === TRADER_ACTION.PARTIAL_CLOSE && typeof session.reducePosition === 'function') {
+          await session.reducePosition({ symbol: position.symbol, quantity: position.quantity * decision.close_fraction, market: snapshots[0], reason: 'TRADER_PARTIAL_CLOSE' });
+        } else if (decision.action === TRADER_ACTION.CLOSE) {
+          await session.closePosition({ symbol: position.symbol, market: snapshots[0], reason: 'TRADER_CLOSE' });
+        }
+        return { status: decision.action };
+      }
       if (!ENTRY_ACTIONS.has(decision.action)) return { status: decision.action };
       if (update || session.killSwitchState?.().engaged) return { status: update ? 'UPDATE_NO_ENTRY' : 'KILL_SWITCH' };
       const key = entryDedupeKey(decision);
@@ -255,5 +279,5 @@ export function createTradingEngine(options) {
     running = false;
   }
 
-  return Object.freeze({ cycle, recover, executePlan, run, stop, state: () => ({ plans: new Map(plans), entryKeys: new Set(entryKeys), running }) });
+  return Object.freeze({ cycle, recover, executePlan, run, stop, state: () => ({ plans: new Map(plans), entryKeys: new Set(entryKeys), budget: { ...budget }, running }) });
 }
