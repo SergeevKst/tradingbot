@@ -1,0 +1,211 @@
+/**
+ * PAPER-only continuous Trader orchestrator.
+ *
+ * The engine owns scheduling, durable plan state and AI degradation policy. It
+ * never sizes or admits an entry itself: every entry is sent to PaperSession,
+ * whose Risk Engine remains the sole approval authority.
+ */
+import { ConfigError } from '../config/config-error.mjs';
+import { createJournalEvent, JOURNAL_EVENT } from '../state/journal.mjs';
+import { evaluateTradePlan, TRADE_PLAN_EVENT } from './trade-plan.mjs';
+import { buildTraderContext } from './trader-context.mjs';
+import { TRADER_ACTION } from './trader-contract.mjs';
+
+const ENTRY_ACTIONS = new Set([TRADER_ACTION.ENTER_LONG, TRADER_ACTION.ENTER_SHORT]);
+
+function finite(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function positionState(position, snapshot, state) {
+  const price = finite(snapshot?.markPrice) ?? finite(snapshot?.lastPrice);
+  if (price === null) return null;
+  return {
+    side: position.side,
+    entryPrice: position.entryPrice,
+    initialStopLoss: state.initial_stop_loss,
+    stopLoss: position.stopLoss,
+    takeProfit: position.takeProfit,
+    currentPrice: price,
+    openedAt: state.opened_at,
+    breakevenApplied: state.breakeven_applied,
+    trailingActive: state.trailing_active,
+    partialClosed: state.partial_closed,
+    fundingRate: snapshot.fundingRate ?? null,
+    indicators: snapshot.indicators ?? null,
+  };
+}
+
+/** A stable entry identity survives restart through the append-only journal. */
+export function entryDedupeKey(decision) {
+  return `${decision.symbol}|${decision.hypothesis}|${decision.decision_id}`;
+}
+
+export function decisionToProposal(decision, now) {
+  return Object.freeze({
+    symbol: decision.symbol,
+    side: decision.action === TRADER_ACTION.ENTER_LONG ? 'LONG' : 'SHORT',
+    entryPrice: decision.entry_price,
+    stopLossPrice: decision.stop_loss,
+    takeProfitPrice: decision.take_profit,
+    confidence: decision.confidence,
+    strategyId: `ai-trader:${decision.decision_id}`,
+    timestamp: now,
+  });
+}
+
+/** Replay the engine-owned state from journal records, without any exchange I/O. */
+export function replayTradingEngine(events) {
+  const plans = new Map();
+  const entries = new Set();
+  for (const event of events ?? []) {
+    const meta = event?.metadata;
+    if (event?.eventType === JOURNAL_EVENT.TRADE_PLAN_ACTION && meta?.kind === 'PLAN_STATE' && typeof meta.symbol === 'string') {
+      plans.set(meta.symbol, meta.state);
+    }
+    if (event?.eventType === JOURNAL_EVENT.TRADE_PLAN_ACTION && meta?.kind === 'ENTRY_DEDUPE' && typeof meta.key === 'string') entries.add(meta.key);
+    if (event?.eventType === JOURNAL_EVENT.POSITION_CLOSED && typeof event.symbol === 'string') plans.delete(event.symbol);
+  }
+  return Object.freeze({ plans, entries });
+}
+
+/**
+ * @param {{
+ *  session: object, marketData: { getSnapshots: () => Promise<object[]> }, trader: { decide: Function },
+ *  journal?: { record: Function }, fees?: object, now?: () => number,
+ *  maxSnapshotAgeMs?: number, contextMaxSymbols?: number, logger?: object
+ * }} options
+ */
+export function createTradingEngine(options) {
+  if (!options?.session || !options?.marketData || !options?.trader) throw new ConfigError('trading engine requires session, marketData and trader');
+  const session = options.session;
+  const now = options.now ?? (() => Date.now());
+  const journal = options.journal ?? session.journal ?? null;
+  const logger = options.logger ?? { warn() {}, info() {}, error() {} };
+  const maxSnapshotAgeMs = options.maxSnapshotAgeMs ?? 30_000;
+  const plans = new Map();
+  const entryKeys = new Set();
+  let recovering = false;
+
+  async function record(eventType, symbol, reason, metadata) {
+    if (!journal?.record) return;
+    await journal.record(createJournalEvent({ eventType, symbol, reason, metadata }));
+  }
+  async function persistPlan(symbol, state) {
+    plans.set(symbol, state);
+    await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, symbol, 'PLAN_STATE', { kind: 'PLAN_STATE', symbol, state });
+  }
+
+  async function recover() {
+    if (!journal?.read) return { plans: 0, entries: 0 };
+    recovering = true;
+    const { events } = await journal.read();
+    const replay = replayTradingEngine(events);
+    for (const [symbol, plan] of replay.plans) plans.set(symbol, plan);
+    for (const key of replay.entries) entryKeys.add(key);
+    recovering = false;
+    return { plans: plans.size, entries: entryKeys.size };
+  }
+
+  async function executePlan(position, snapshot) {
+    const planState = plans.get(position.symbol);
+    if (!planState) return [];
+    const state = positionState(position, snapshot, planState);
+    if (!state) return [];
+    const result = evaluateTradePlan({
+      plan: planState.plan,
+      state,
+      now: now(),
+      fees: options.fees,
+      invalidation_conditions: planState.invalidation_conditions,
+      reevaluation_triggers: planState.reevaluation_triggers,
+      fired_keys: planState.fired_keys,
+    });
+    const next = {
+      ...planState,
+      fired_keys: [...new Set([...planState.fired_keys, ...result.fired_keys])],
+      breakeven_applied: result.next_state.breakevenApplied,
+      trailing_active: result.next_state.trailingActive,
+      partial_closed: result.next_state.partialClosed,
+    };
+    await persistPlan(position.symbol, next); // persist before non-idempotent action
+    for (const event of result.events) {
+      if (event.type === TRADE_PLAN_EVENT.MOVE_STOP || event.type === TRADE_PLAN_EVENT.TRAIL_STOP) {
+        await session.modifyPositionProtection({ symbol: position.symbol, stopLoss: event.price });
+      } else if (event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE) {
+        if (typeof session.reducePosition !== 'function') throw new ConfigError('PAPER session must expose reducePosition for a plan partial close');
+        await session.reducePosition({
+          symbol: position.symbol,
+          quantity: position.quantity * event.size_pct,
+          market: snapshot,
+          reason: 'TRADE_PLAN_PARTIAL_CLOSE',
+        });
+      } else if (event.type === TRADE_PLAN_EVENT.MAX_HOLD_EXPIRED || event.type === TRADE_PLAN_EVENT.INVALIDATED) {
+        await session.closePosition({ symbol: position.symbol, market: snapshot, reason: event.type });
+      } else if (event.type === TRADE_PLAN_EVENT.REEVALUATE) {
+        await record(JOURNAL_EVENT.TRADE_PLAN_REEVALUATE, position.symbol, event.reason, { event });
+        await askTrader([snapshot], position, true);
+      }
+      await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, position.symbol, event.type, { event });
+    }
+    return result.events;
+  }
+
+  async function askTrader(snapshots, position = null, update = false) {
+    let context;
+    try {
+      context = buildTraderContext({ snapshots, maxSymbols: options.contextMaxSymbols ?? 10, now });
+      const outcome = await options.trader.decide({ context, position });
+      if (!outcome?.ok || !outcome.decision) return { status: outcome?.status ?? 'NO_DECISION' };
+      const decision = outcome.decision;
+      if (!ENTRY_ACTIONS.has(decision.action)) return { status: decision.action };
+      if (update || session.killSwitchState?.().engaged) return { status: update ? 'UPDATE_NO_ENTRY' : 'KILL_SWITCH' };
+      const key = entryDedupeKey(decision);
+      if (entryKeys.has(key)) return { status: 'DUPLICATE_ENTRY' };
+      entryKeys.add(key);
+      await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, decision.symbol, 'ENTRY_DEDUPE', { kind: 'ENTRY_DEDUPE', key });
+      const snapshot = snapshots.find((item) => item.symbol === decision.symbol);
+      const admitted = await session.submit({ proposal: decisionToProposal(decision, now()), market: snapshot });
+      if (admitted.executed) {
+        await persistPlan(decision.symbol, {
+          decision_id: decision.decision_id,
+          opened_at: now(),
+          initial_stop_loss: decision.stop_loss,
+          plan: decision.trade_plan,
+          invalidation_conditions: decision.invalidation_conditions,
+          reevaluation_triggers: decision.reevaluation_triggers,
+          fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false,
+        });
+      }
+      return { status: admitted.executed ? 'ENTERED' : 'RISK_REFUSED', admitted };
+    } catch (error) {
+      // ConfigError from prompt/context and provider failures are non-decisions:
+      // protection keeps running and the next cadence is allowed to retry.
+      logger.warn('trader call rejected; continuing deterministic protection', { error: error instanceof Error ? error.message : String(error) });
+      await record(JOURNAL_EVENT.AI_DECISION_REJECTED, null, 'ENGINE_DECIDE_REJECTED', { issue_count: 1 });
+      return { status: 'NO_TRADE' };
+    }
+  }
+
+  async function cycle() {
+    if (recovering) return { status: 'RECOVERING' };
+    const snapshots = await options.marketData.getSnapshots();
+    const current = now();
+    const usable = snapshots.filter((snapshot) => {
+      const at = Date.parse(snapshot.timestamp);
+      return Number.isFinite(at) && current - at <= maxSnapshotAgeMs;
+    });
+    if (usable.length === 0) return { status: 'STALE_SNAPSHOT' };
+    for (const snapshot of usable) await session.onMarketUpdate(snapshot);
+    const positions = await session.getOpenPositions();
+    const events = [];
+    for (const position of positions) {
+      const snapshot = usable.find((item) => item.symbol === position.symbol);
+      if (snapshot) events.push(...(await executePlan(position, snapshot)));
+    }
+    const entry = await askTrader(usable);
+    return { status: 'OK', events, entry };
+  }
+
+  return Object.freeze({ cycle, recover, executePlan, state: () => ({ plans: new Map(plans), entryKeys: new Set(entryKeys) }) });
+}

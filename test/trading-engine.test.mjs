@@ -1,0 +1,91 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createTradingEngine, entryDedupeKey, replayTradingEngine } from '../src/ai/trading-engine.mjs';
+import { JOURNAL_EVENT } from '../src/state/journal.mjs';
+import { topUniverse } from './fixtures/trader-context-snapshot.mjs';
+
+const NOW = 1_767_225_600_000;
+const plan = Object.freeze({
+  breakeven: { enabled: true, trigger_r: 1, buffer_pct: 0 },
+  trailing: { enabled: false, activation_r: null, distance_pct: null },
+  partial_close: { enabled: false, trigger_r: null, size_pct: null },
+  max_hold_minutes: 60,
+});
+
+function snapshot(price = 101) {
+  const item = topUniverse()[0];
+  return { ...item, symbol: 'BTCUSDT', timestamp: new Date(NOW).toISOString(), markPrice: price, lastPrice: price };
+}
+
+function dependencies() {
+  const events = [];
+  const calls = [];
+  const session = {
+    journal: { record: async (event) => events.push(event), read: async () => ({ events }) },
+    onMarketUpdate: async () => {},
+    getOpenPositions: async () => [{ symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 }],
+    modifyPositionProtection: async (input) => calls.push(['protect', input]),
+    closePosition: async (input) => calls.push(['close', input]),
+    submit: async () => ({ executed: false }),
+    killSwitchState: () => ({ engaged: false }),
+  };
+  return { session, events, calls };
+}
+
+test('ENGINE: a persisted plan moves fee-aware break-even exactly once and journals state before action', async () => {
+  const { session, events, calls } = dependencies();
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot()] }, trader: { decide: async () => ({ ok: false }) }, now: () => NOW, fees: { entryRate: 0.001, exitRate: 0.001 } });
+  await session.journal.record({ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: { opened_at: NOW - 1000, initial_stop_loss: 99, plan, invalidation_conditions: [], reevaluation_triggers: [], fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false } } });
+  await engine.recover();
+  await engine.cycle();
+  assert.equal(calls.filter(([kind]) => kind === 'protect').length, 1);
+  assert.ok(calls[0][1].stopLoss > 100);
+  assert.equal(events.at(-1).eventType, JOURNAL_EVENT.TRADE_PLAN_ACTION);
+  await engine.cycle();
+  assert.equal(calls.filter(([kind]) => kind === 'protect').length, 1, 'recovered state suppresses duplicate protection');
+});
+
+test('ENGINE: stale snapshots refuse both entry scans and actions', async () => {
+  const { session, calls } = dependencies();
+  let decisions = 0;
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [{ ...snapshot(), timestamp: new Date(NOW - 60_000).toISOString() }] }, trader: { decide: async () => { decisions += 1; return { ok: true }; } }, now: () => NOW, maxSnapshotAgeMs: 1_000 });
+  const result = await engine.cycle();
+  assert.equal(result.status, 'STALE_SNAPSHOT');
+  assert.equal(decisions, 0);
+  assert.equal(calls.length, 0);
+});
+
+test('ENGINE: restart replay keeps prior entry identity and never admits it twice', () => {
+  const decision = { symbol: 'BTCUSDT', hypothesis: 'breakout', decision_id: 'dec_1' };
+  const key = entryDedupeKey(decision);
+  const state = replayTradingEngine([
+    { eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, metadata: { kind: 'ENTRY_DEDUPE', key } },
+    { eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: { opened_at: NOW } } },
+  ]);
+  assert.equal(state.entries.has(key), true);
+  assert.equal(state.plans.get('BTCUSDT').opened_at, NOW);
+});
+
+test('ENGINE: a throwing decision service is a NO_TRADE and does not interrupt position protection', async () => {
+  const { session, calls } = dependencies();
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot()] }, trader: { decide: async () => { throw new Error('provider unavailable'); } }, now: () => NOW });
+  const result = await engine.cycle();
+  assert.equal(result.status, 'OK');
+  assert.equal(result.entry.status, 'NO_TRADE');
+  assert.equal(calls.length, 0);
+});
+
+test('ENGINE: a partial-close plan submits a reduce-only quantity exactly once', async () => {
+  const { session, events, calls } = dependencies();
+  const partialPlan = { ...plan, partial_close: { enabled: true, trigger_r: 1, size_pct: 0.4 } };
+  session.reducePosition = async (input) => calls.push(['reduce', input]);
+  await session.journal.record({ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: { opened_at: NOW - 1000, initial_stop_loss: 99, plan: partialPlan, invalidation_conditions: [], reevaluation_triggers: [], fired_keys: [], breakeven_applied: true, trailing_active: false, partial_closed: false } } });
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot(102)] }, trader: { decide: async () => ({ ok: false }) }, now: () => NOW });
+  await engine.recover();
+  await engine.cycle();
+  await engine.cycle();
+  assert.equal(calls.filter(([kind]) => kind === 'reduce').length, 1);
+  assert.equal(calls.find(([kind]) => kind === 'reduce')[1].quantity, 0.4);
+  assert.ok(events.some((event) => event.reason === 'PARTIAL_CLOSE'));
+});

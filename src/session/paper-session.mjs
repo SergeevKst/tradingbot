@@ -433,6 +433,28 @@ export async function buildPaperSessionApi(options) {
     },
 
     /**
+     * Reduce an existing PAPER position. This cannot open or enlarge exposure;
+     * the adapter converts whole-position and dust residuals into full closes.
+     * A realized leg updates the daily ledger while residual protection remains.
+     *
+     * @param {{ symbol: string, quantity: number, price?: number, reason?: string, market?: unknown, minNotionalUsd?: number }} input
+     */
+    async reducePosition(input) {
+      syncDailyState();
+      const normalized = normalizeSymbol(input?.symbol);
+      if (!normalized.ok) {
+        return { ok: false, reasonCode: REASON_CODE.INVALID_SYMBOL, message: normalized.message };
+      }
+      const result = await adapter.reducePosition({ ...input, symbol: normalized.value });
+      if (result.ok && result.fill) {
+        applyDaily({ realizedPnlUsd: netPnlOf(result.fill), countTrade: false });
+        await persistState();
+      }
+      await flushJournal();
+      return result;
+    },
+
+    /**
      * Update the protective levels of an open position.
      *
      * Worth noting for the ambiguity rule in the executor: moving both levels so
