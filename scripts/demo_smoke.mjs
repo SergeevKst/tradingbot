@@ -17,9 +17,6 @@ function line(label, value) {
   console.log(`${label}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
 }
 
-function mask(value) {
-  return `${value.slice(0, 4)}…len=${value.length}`;
-}
 
 function openPosition(result) {
   const positions = Array.isArray(result?.list) ? result.list : [];
@@ -66,7 +63,7 @@ async function main() {
   let operationError = null;
   try {
     line('host', client.baseUrl);
-    line('auth key id', mask(credentials.apiKey));
+    line('key loaded', 'yes');
     line('server time', await client.getServerTime());
     const wallet = await client.getWalletBalance();
     const coins = wallet.list?.[0]?.coin ?? [];
@@ -87,7 +84,7 @@ async function main() {
       orderLinkId: `demo-smoke-${Date.now()}`,
     });
     entryOrderId = entry.orderId;
-    line('entry order id', entryOrderId ? mask(entryOrderId) : 'unavailable');
+    line('entry accepted', entryOrderId ? 'yes' : 'no');
 
     openedPosition = await waitForPosition(client);
     if (!openedPosition) throw new Error('Demo market entry did not produce a position within the cleanup window.');
@@ -113,7 +110,7 @@ async function main() {
       reduceOnly: true,
       orderLinkId: `demo-smoke-close-${Date.now()}`,
     });
-    line('close order id', close.orderId ? mask(close.orderId) : 'unavailable');
+    line('close accepted', close.orderId ? 'yes' : 'no');
     openedPosition = null;
     line('result', 'Demo entry, exchange-side SL/TP attachment, and immediate close succeeded.');
   } catch (error) {
@@ -135,7 +132,7 @@ async function main() {
           reduceOnly: true,
           orderLinkId: `demo-smoke-cleanup-${Date.now()}`,
         });
-        line('cleanup close order id', cleanup.orderId ? mask(cleanup.orderId) : 'unavailable');
+        line('cleanup close accepted', cleanup.orderId ? 'yes' : 'no');
       }
       // Market orders normally fill immediately. A best-effort cancel is scoped
       // to this run's entry only and never cancels unrelated user orders.
