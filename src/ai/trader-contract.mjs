@@ -936,29 +936,38 @@ export function finalizeTraderDecision(value, stamp) {
 }
 
 /**
- * The side a decision implies for a position, or null when it carries none.
+ * The symbol a decision names, normalized the way the context normalizes
+ * symbols (trimmed, upper case), or null when it names none.
  *
- * @param {object} decision
- * @returns {'LONG' | 'SHORT' | null}
+ * @param {unknown} decision
+ * @returns {string | null}
  */
-export function decisionSide(decision) {
-  if (decision?.action === TRADER_ACTION.ENTER_LONG) return 'LONG';
-  if (decision?.action === TRADER_ACTION.ENTER_SHORT) return 'SHORT';
-  return null;
+export function decisionSymbol(decision) {
+  if (decision === null || typeof decision !== 'object') return null;
+  const symbol = /** @type {any} */ (decision).symbol;
+  if (typeof symbol !== 'string') return null;
+  const normalized = symbol.trim().toUpperCase();
+  return normalized === '' ? null : normalized;
 }
 
 /**
- * Guard used by the seam: a decision must name the symbol it was asked about.
+ * Guard used by the seam: a decision must name a symbol the model was actually
+ * given.
+ *
+ * `expected` is either the single symbol that was asked about or the list of
+ * symbols the context carried. Accepting none of them is the difference between
+ * "the model answered about a symbol" and "the model answered about an
+ * instrument that had no data, no precision limits and nothing the Risk Engine
+ * could price".
  *
  * @param {unknown} decision
- * @param {unknown} expectedSymbol
+ * @param {string | readonly string[] | null | undefined} expected
  * @returns {boolean}
  */
-export function decisionMatchesSymbol(decision, expectedSymbol) {
-  if (typeof expectedSymbol !== 'string' || expectedSymbol.trim() === '') return false;
-  return (
-    decision !== null &&
-    typeof decision === 'object' &&
-    /** @type {any} */ (decision).symbol === expectedSymbol.trim().toUpperCase()
-  );
+export function decisionMatchesSymbol(decision, expected) {
+  const actual = decisionSymbol(decision);
+  if (actual === null) return false;
+  if (typeof expected === 'string') return expected.trim().toUpperCase() === actual;
+  if (!Array.isArray(expected)) return false;
+  return expected.some((symbol) => typeof symbol === 'string' && symbol.trim().toUpperCase() === actual);
 }

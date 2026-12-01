@@ -14,13 +14,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  DEFAULT_MAX_CALLS_PER_HOUR,
+  DEFAULT_MAX_CONTEXT_BYTES,
   DEFAULT_MAX_RESPONSE_BYTES,
   TRADER_DECISION_STATUS,
   buildTelemetryRecord,
   createTraderDecisionService,
+  createTraderDecisionServiceFromConfig,
   estimateTokens,
 } from '../src/ai/trader-decision-service.mjs';
-import { buildTraderContext } from '../src/ai/trader-context.mjs';
+import { DEFAULT_TRADER_CONTEXT_BYTES, buildTraderContext } from '../src/ai/trader-context.mjs';
 import { CODEX_TRADER_DECISION_OUTPUT_SCHEMA } from '../src/ai/trader-contract.mjs';
 import { createJournal, readJournal } from '../src/state/journal.mjs';
 import { ConfigError } from '../src/config/config-error.mjs';
@@ -476,6 +479,10 @@ test('TRADER SEAM: construction refuses an unusable configuration', () => {
   assert.throws(() => createTraderDecisionService({ transport, model: MODEL, timeoutMs: 0 }), /timeoutMs/);
   assert.throws(() => createTraderDecisionService({ transport, model: MODEL, journal: {} }), /must expose record/);
   assert.throws(() => createTraderDecisionService({ transport, model: MODEL, maxResponseBytes: -1 }), ConfigError);
+  assert.throws(() => createTraderDecisionService({ transport, model: MODEL, maxContextBytes: 0 }), /maxContextBytes/);
+  assert.throws(() => createTraderDecisionService({ transport, model: MODEL, maxCallsPerHour: 2.5 }), /maxCallsPerHour/);
+  assert.throws(() => createTraderDecisionServiceFromConfig({ transport }), /requires a loaded Trader config/);
+  assert.throws(() => createTraderDecisionServiceFromConfig(null), /requires an options object/);
 });
 
 test('TRADER SEAM: telemetry falls back to a flagged estimate when usage is absent', () => {
@@ -500,8 +507,32 @@ test('TRADER SEAM: telemetry falls back to a flagged estimate when usage is abse
   assert.equal(record.cost.input, 1000);
   assert.equal(record.cost.output, 100);
   assert.equal(record.cost.unit, 'tokens');
+  assert.equal(record.cost.spent, true, 'a record built for a call is a spent call unless told otherwise');
   assert.equal(estimateTokens('abcd'), 1);
   assert.equal(estimateTokens(''), 0);
+
+  // A locally refused attempt spent nothing, and the record must say so rather
+  // than showing an estimated prompt cost that was never paid.
+  const unpaid = buildTelemetryRecord({
+    provider: 'codex',
+    model: MODEL,
+    promptVersion: 'trader-decision-v1',
+    schemaVersion: '1',
+    snapshotId: 'snap_x',
+    contextBytes: 1000,
+    promptBytes: 0,
+    wallTimeMs: 3,
+    transportDurationMs: null,
+    usage: null,
+    promptText: '',
+    responseText: null,
+    status: 'BUDGET_EXHAUSTED',
+    decisionId: null,
+    spent: false,
+  });
+  assert.equal(unpaid.cost.spent, false);
+  assert.equal(unpaid.cost.input, 0);
+  assert.equal(unpaid.cost.output, 0);
 
   const measured = buildTelemetryRecord({
     ...record,
@@ -539,12 +570,185 @@ test('TRADER SEAM: the trader layer has no path to execution, session or an exch
   }
 });
 
+test('TRADER SEAM: a decision about a symbol the context never carried is refused', async () => {
+  // The answer echoes the right snapshot_id, so the only thing separating it
+  // from a valid decision is the instrument: it was not in the context, so the
+  // model had no data, no precision limits and no ranking for it.
+  const journal = memoryJournal();
+  const { transport, requests } = transportDouble({
+    content: JSON.stringify(decisionBody({ symbol: 'NOTINCONTEXTUSDT' })),
+  });
+  const service = createTraderDecisionService({
+    enabled: true,
+    transport,
+    model: MODEL,
+    journal: journal.journal,
+    clock: fakeClock(),
+  });
+
+  const result = await service.decide({ context: CONTEXT });
+
+  assert.equal(requests.length, 1, 'the call was made, so it must be costed');
+  assert.equal(result.ok, false);
+  assert.equal(result.status, TRADER_DECISION_STATUS.SYMBOL_NOT_IN_CONTEXT);
+  assert.equal(result.decision, null);
+  assert.ok(result.issues[0].includes('NOTINCONTEXTUSDT'));
+  assert.equal(journal.types().includes('AI_DECISION_ACCEPTED'), false, 'nothing may be accepted');
+  assert.ok(journal.types().includes('AI_DECISION_CALL'), 'the wasted call is still costed');
+  assert.equal(result.telemetry.cost.spent, true);
+
+  // The rejection is attributed to the symbol the answer named, not to whichever
+  // instrument happened to rank first in the context.
+  const rejected = journal.events.find((event) => event.eventType === 'AI_DECISION_REJECTED');
+  assert.equal(rejected.symbol, 'NOTINCONTEXTUSDT');
+  assert.equal(rejected.reason, TRADER_DECISION_STATUS.SYMBOL_NOT_IN_CONTEXT);
+
+  // A one-symbol context is the narrow case: naming anything but that symbol is
+  // refused, naming it is accepted.
+  const single = buildTraderContext({
+    snapshots: [multiTimeframeSnapshot({ symbol: 'ETHUSDT', price: 3200, turnover24hUsd: 8e9 })],
+    now: () => NOW,
+  });
+  const forSingleSymbol = (symbol) =>
+    createTraderDecisionService({
+      enabled: true,
+      model: MODEL,
+      clock: fakeClock(),
+      transport: transportDouble({
+        content: JSON.stringify(decisionBody({ symbol, snapshot_id: single.snapshot_id })),
+      }).transport,
+    });
+
+  const foreign = await forSingleSymbol('BTCUSDT').decide({ context: single });
+  assert.equal(foreign.status, TRADER_DECISION_STATUS.SYMBOL_NOT_IN_CONTEXT);
+  const own = await forSingleSymbol('ETHUSDT').decide({ context: single });
+  assert.equal(own.ok, true, JSON.stringify(own.issues));
+  assert.equal(own.decision.symbol, 'ETHUSDT');
+});
+
+test('TRADER SEAM: the trader-layer call budget is enforced, not merely configured', async () => {
+  let now = NOW;
+  const clock = () => now;
+  const journal = memoryJournal();
+  const { transport, requests } = transportDouble({ content: JSON.stringify(decisionBody()) });
+  const service = createTraderDecisionService({
+    enabled: true,
+    transport,
+    model: MODEL,
+    journal: journal.journal,
+    clock,
+    maxCallsPerHour: 2,
+  });
+
+  assert.equal(service.stats().remainingCalls, 2);
+  assert.equal((await service.decide({ context: CONTEXT })).ok, true);
+  now += 1000;
+  assert.equal((await service.decide({ context: CONTEXT })).ok, true);
+  now += 1000;
+  assert.equal(service.stats().remainingCalls, 0);
+
+  const refused = await service.decide({ context: CONTEXT });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.status, TRADER_DECISION_STATUS.BUDGET_EXHAUSTED);
+  assert.equal(refused.decision, null);
+  assert.equal(requests.length, 2, 'an exhausted budget must not reach the provider');
+  assert.equal(refused.telemetry.cost.spent, false, 'a refused call spent nothing');
+  assert.equal(refused.telemetry.cost.input, 0);
+  assert.ok(journal.types().includes('AI_DECISION_REJECTED'));
+
+  // The window rolls: an hour after the first call, one slot is free again.
+  now = NOW + 60 * 60 * 1000 + 1;
+  assert.equal(service.stats().remainingCalls, 1);
+  const afterRollover = await service.decide({ context: CONTEXT });
+  assert.equal(afterRollover.ok, true, JSON.stringify(afterRollover.issues));
+  assert.equal(requests.length, 3);
+});
+
+test('TRADER SEAM: a locally refused attempt never consumes a budget slot', async () => {
+  const service = createTraderDecisionService({
+    enabled: true,
+    transport: transportDouble({ content: JSON.stringify(decisionBody()) }).transport,
+    model: MODEL,
+    maxPromptBytes: 512,
+    maxCallsPerHour: 1,
+    clock: fakeClock(),
+  });
+
+  const refused = await service.decide({ context: CONTEXT });
+  assert.equal(refused.status, TRADER_DECISION_STATUS.PROMPT_TOO_LARGE);
+  assert.equal(refused.telemetry.cost.spent, false);
+  assert.equal(refused.telemetry.cost.input, 0, 'no prompt was sent, so nothing was spent');
+  assert.equal(service.stats().remainingCalls, 1, 'the slot is still there');
+});
+
+test('TRADER SEAM: an oversized context is refused locally, without spending a call', async () => {
+  const journal = memoryJournal();
+  const { transport, requests } = transportDouble({ content: JSON.stringify(decisionBody()) });
+  const service = createTraderDecisionService({
+    enabled: true,
+    transport,
+    model: MODEL,
+    journal: journal.journal,
+    maxContextBytes: 1024,
+    clock: fakeClock(),
+  });
+
+  const result = await service.decide({ context: CONTEXT });
+  assert.equal(result.status, TRADER_DECISION_STATUS.CONTEXT_TOO_LARGE);
+  assert.equal(result.decision, null);
+  assert.equal(requests.length, 0, 'the provider must not be called for a refused context');
+  assert.equal(result.telemetry.cost.spent, false);
+  assert.ok(journal.types().includes('AI_DECISION_CALL'), 'the refusal is still an audit fact');
+});
+
+test('TRADER SEAM: the deployment config is what the seam enforces', async () => {
+  const { transport, requests } = transportDouble({ content: JSON.stringify(decisionBody()) });
+  // One call per hour, from the same loader production uses. If the config were
+  // parsed but unwired, the second call would go through.
+  const config = loadTraderProviderConfig({
+    AI_TRADER_ENABLED: 'true',
+    AI_TRADER_MAX_CALLS_PER_HOUR: '1',
+    AI_TRADER_CONTEXT_MAX_BYTES: '16384',
+  });
+  const service = createTraderDecisionServiceFromConfig({ config, transport, clock: fakeClock() });
+
+  assert.equal(service.enabled(), true);
+  assert.equal(service.stats().maxCallsPerHour, 1);
+  assert.equal(service.stats().maxContextBytes, 16384);
+  assert.equal((await service.decide({ context: CONTEXT })).ok, true);
+  const refused = await service.decide({ context: CONTEXT });
+  assert.equal(refused.status, TRADER_DECISION_STATUS.BUDGET_EXHAUSTED);
+  assert.equal(requests.length, 1);
+
+  const tight = createTraderDecisionServiceFromConfig({
+    config: loadTraderProviderConfig({ AI_TRADER_ENABLED: 'true', AI_TRADER_CONTEXT_MAX_BYTES: '1024' }),
+    transport: transportDouble({ content: JSON.stringify(decisionBody()) }).transport,
+    clock: fakeClock(),
+  });
+  const tooLarge = await tight.decide({ context: CONTEXT });
+  assert.equal(tooLarge.status, TRADER_DECISION_STATUS.CONTEXT_TOO_LARGE);
+
+  // Without an opt-in the factory still builds a service that makes no calls.
+  const disabled = createTraderDecisionServiceFromConfig({
+    config: loadTraderProviderConfig({}),
+    transport: transportDouble({ content: JSON.stringify(decisionBody()) }).transport,
+    clock: fakeClock(),
+  });
+  assert.equal((await disabled.decide({ context: CONTEXT })).status, TRADER_DECISION_STATUS.DISABLED);
+});
+
 test('TRADER CONFIG: the trader provider is disabled by default and pinned to the reviewed catalog', () => {
   const defaults = loadTraderProviderConfig({});
   assert.equal(defaults.enabled, false, 'nothing is enabled by default');
   assert.equal(defaults.model, CODEX_ROUTINE_MODEL);
   assert.equal(defaults.contextMaxBytes, 16 * 1024);
   assert.equal(defaults.maxCallsPerHour, 6);
+
+  // The seam's defaults and the loader's defaults must agree: a service built
+  // without explicit options must enforce the limits the deployment documents.
+  assert.equal(DEFAULT_MAX_CALLS_PER_HOUR, defaults.maxCallsPerHour);
+  assert.equal(DEFAULT_MAX_CONTEXT_BYTES, defaults.contextMaxBytes);
+  assert.equal(DEFAULT_MAX_CONTEXT_BYTES, DEFAULT_TRADER_CONTEXT_BYTES);
 
   const enabled = loadTraderProviderConfig({
     AI_TRADER_ENABLED: 'true',

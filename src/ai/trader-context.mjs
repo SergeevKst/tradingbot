@@ -339,7 +339,13 @@ export function buildTraderContext(input) {
   const SNAPSHOT_ID_PLACEHOLDER = `snap_${'0'.repeat(16)}_${'0'.repeat(13)}`;
   const generatedAt = new Date(nowMs).toISOString();
 
-  for (const step of REDUCTION_LADDER) {
+  // Build every ladder step once, at full symbol count. The measurement loop
+  // below walks symbol count OUTSIDE and ladder steps INSIDE, so tightening the
+  // cap sheds per-symbol detail (extra fields → extra timeframes → instrument
+  // limits) before it sheds a whole instrument. TOP-N coverage is the point of
+  // the ranked universe: an instrument missing from the context cannot be
+  // decided on at all, while a slightly coarser summary of one can.
+  const ladderBlocks = REDUCTION_LADDER.map((step) => {
     /** @type {string[]} */
     const omittedTimeframes = [];
     const blocks = wanted.map((entry) => {
@@ -353,10 +359,13 @@ export function buildTraderContext(input) {
       }
       return block;
     });
+    return { blocks, omittedTimeframes };
+  });
 
-    // Symbol reduction is the last lever: drop from the tail of the ranking so
-    // the most liquid instrument is always present.
-    for (let symbolCount = blocks.length; symbolCount >= 1; symbolCount -= 1) {
+  // Symbol reduction is the last lever: drop from the tail of the ranking so
+  // the most liquid instrument is always present.
+  for (let symbolCount = wanted.length; symbolCount >= 1; symbolCount -= 1) {
+    for (const { blocks, omittedTimeframes } of ladderBlocks) {
       /** Content is what the id is a hash OF; the id itself is not hashed. */
       const content = {
         schema_version: TRADER_CONTEXT_SCHEMA_VERSION,

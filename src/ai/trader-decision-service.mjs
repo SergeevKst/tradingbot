@@ -19,12 +19,20 @@
  *     and nothing is journaled; production opt-in is a config decision
  *     (`loadTraderProviderConfig`), not a default;
  *   - no side effects on a bad answer. An unparseable, over-sized, contract-
- *     violating or snapshot-mismatched answer yields `decision: null` and no
- *     `AI_DECISION_ACCEPTED` record. The only record written is telemetry;
+ *     violating, snapshot-mismatched or out-of-context answer yields
+ *     `decision: null` and no `AI_DECISION_ACCEPTED` record. What is written is
+ *     telemetry: a refused attempt is costed (`AI_DECISION_CALL`) and named
+ *     (`AI_DECISION_REJECTED`);
  *   - the model cannot bind a decision to data it did not see: `snapshot_id` is
- *     echoed by the model and verified against the context that was sent;
+ *     echoed by the model and verified against the context that was sent, and
+ *     `symbol` must be one of the symbols that context actually carried;
+ *   - bounded three ways: the context has a byte budget, the prompt has one, and
+ *     the Trader-layer hourly call budget is enforced here rather than merely
+ *     configured (the transport keeps its own lower-level window below it);
  *   - stateless: nothing is retained between calls, and the prompt for call N
- *     contains no fragment of call N-1 (no history accumulation);
+ *     contains no fragment of call N-1 (no history accumulation). The only state
+ *     this module keeps is the call-budget window, which is in-process and
+ *     deliberately not per-symbol;
  *   - the transport is injected, so this module cannot read a credential, spawn a
  *     process on its own, or reach an exchange. It imports no execution code.
  *
@@ -38,6 +46,8 @@ import { silentLogger } from '../util/logger.mjs';
 import {
   CODEX_TRADER_DECISION_OUTPUT_SCHEMA,
   TRADER_SCHEMA_VERSION,
+  decisionMatchesSymbol,
+  decisionSymbol,
   finalizeTraderDecision,
   parseTraderResponse,
   validateTraderDecision,
@@ -56,10 +66,16 @@ export const TRADER_DECISION_STATUS = Object.freeze({
   CONTRACT_VIOLATION: 'CONTRACT_VIOLATION',
   /** The answer claimed a different snapshot than the one it was given. */
   SNAPSHOT_MISMATCH: 'SNAPSHOT_MISMATCH',
+  /** The answer is about an instrument the context did not carry. */
+  SYMBOL_NOT_IN_CONTEXT: 'SYMBOL_NOT_IN_CONTEXT',
   /** The provider never produced a usable answer (timeout, auth, transport). */
   PROVIDER_ERROR: 'PROVIDER_ERROR',
+  /** The context itself is over the deployment's byte budget. */
+  CONTEXT_TOO_LARGE: 'CONTEXT_TOO_LARGE',
   /** The assembled prompt itself is over the deployment's byte budget. */
   PROMPT_TOO_LARGE: 'PROMPT_TOO_LARGE',
+  /** The Trader-layer hourly call budget is spent. */
+  BUDGET_EXHAUSTED: 'BUDGET_EXHAUSTED',
 });
 
 /** Default hard cap on the model's raw response, before any parsing. */
@@ -67,6 +83,19 @@ export const DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024;
 
 /** Default per-call prompt budget, matching the transport's own default. */
 export const DEFAULT_MAX_PROMPT_BYTES = 64 * 1024;
+
+/**
+ * Default budget for the serialized context, matching the context builder's own
+ * default cap (`DEFAULT_TRADER_CONTEXT_BYTES`). The seam does not trust its
+ * caller to have applied it.
+ */
+export const DEFAULT_MAX_CONTEXT_BYTES = 16 * 1024;
+
+/** Default Trader-layer call budget, matching `TRADER_PROVIDER_DEFAULTS`. */
+export const DEFAULT_MAX_CALLS_PER_HOUR = 6;
+
+/** Width of one call-budget window: a rolling hour. */
+export const CALL_BUDGET_WINDOW_MS = 60 * 60 * 1000;
 
 /** Journal event types this service writes (see `src/state/journal.mjs`). */
 export const TRADER_DECISION_EVENT = Object.freeze({
@@ -116,6 +145,7 @@ export function estimateTokens(text) {
  *   status: string,
  *   decisionId: string | null,
  *   issues?: readonly string[],
+ *   spent?: boolean,
  * }} input
  * @returns {Readonly<object>}
  */
@@ -139,6 +169,10 @@ export function buildTelemetryRecord(input) {
       output: measuredOutput ?? estimateTokens(input.responseText ?? ''),
       unit: 'tokens',
       estimated,
+      // True only when the provider was actually invoked. A locally refused
+      // attempt (context/prompt over budget, budget exhausted) costs nothing,
+      // and the record must not look like a spent call in a cost analysis.
+      spent: input.spent ?? true,
     }),
     status: input.status,
     decision_id: input.decisionId,
@@ -156,7 +190,9 @@ export function buildTelemetryRecord(input) {
  * @property {number} [timeoutMs]
  * @property {number} [maxPromptBytes]
  * @property {number} [maxResponseBytes]
- * @property {number} [maxContextBytes] used for the telemetry bound check only
+ * @property {number} [maxContextBytes] hard cap on the serialized context (default 16 KB);
+ *   a context over it is refused with CONTEXT_TOO_LARGE before the prompt is built
+ * @property {number} [maxCallsPerHour] Trader-layer rolling-hour call budget (default 6)
  * @property {readonly object[]} [skills] skill excerpts folded into the system message
  * @property {{ record: (event: object) => Promise<void> | void }} [journal]
  * @property {() => number} [clock]
@@ -204,6 +240,18 @@ export function createTraderDecisionService(options) {
       field: 'maxResponseBytes',
     });
   }
+  const maxContextBytes = options.maxContextBytes ?? DEFAULT_MAX_CONTEXT_BYTES;
+  if (!Number.isSafeInteger(maxContextBytes) || maxContextBytes <= 0) {
+    throw new ConfigError('the trader decision service maxContextBytes must be a positive integer', {
+      field: 'maxContextBytes',
+    });
+  }
+  const maxCallsPerHour = options.maxCallsPerHour ?? DEFAULT_MAX_CALLS_PER_HOUR;
+  if (!Number.isSafeInteger(maxCallsPerHour) || maxCallsPerHour <= 0) {
+    throw new ConfigError('the trader decision service maxCallsPerHour must be a positive integer', {
+      field: 'maxCallsPerHour',
+    });
+  }
   const skills = Array.isArray(options.skills) ? Object.freeze([...options.skills]) : Object.freeze([]);
   const journal = options.journal ?? null;
   if (journal !== null && typeof journal.record !== 'function') {
@@ -214,6 +262,42 @@ export function createTraderDecisionService(options) {
 
   /** In-memory sequence, only used to make decision ids unique within a run. */
   let sequence = 0;
+
+  /**
+   * Times of the calls that consumed a slot in the rolling window.
+   *
+   * The transport keeps its own window below this one; this is the decision
+   * layer's ceiling, and it exists because "how often is the model asked" is a
+   * decision-layer policy, not a transport detail. In-process by design: a
+   * restart forgets the window exactly like every other budget in this system,
+   * and that limitation is recorded in ARCHITECTURE.md §11 rather than hidden.
+   *
+   * @type {number[]}
+   */
+  const callTimestamps = [];
+
+  /** @returns {number} calls still allowed inside the current window */
+  function remainingCalls() {
+    const nowMs = Number(clock());
+    const windowStart = nowMs - CALL_BUDGET_WINDOW_MS;
+    while (callTimestamps.length > 0 && callTimestamps[0] <= windowStart) callTimestamps.shift();
+    return Math.max(0, maxCallsPerHour - callTimestamps.length);
+  }
+
+  /**
+   * Reserve one call slot, or refuse.
+   *
+   * Synchronous on purpose: check-then-record cannot interleave with another
+   * `decide()` that is awaiting the transport, so two concurrent callers cannot
+   * both pass the check and then both spend.
+   *
+   * @returns {boolean} true when a slot was taken
+   */
+  function reserveCallSlot() {
+    if (remainingCalls() <= 0) return false;
+    callTimestamps.push(Number(clock()));
+    return true;
+  }
 
   /**
    * Write one journal event, never letting an audit failure change the outcome
@@ -263,12 +347,112 @@ export function createTraderDecisionService(options) {
 
     const context = request.context;
     const snapshotId = typeof context.snapshot_id === 'string' ? context.snapshot_id : null;
+    /** The symbols actually sent. A decision about anything else is refused. */
+    const contextSymbols = Array.isArray(context.symbols)
+      ? context.symbols
+          .map((entry) => (typeof entry?.symbol === 'string' ? entry.symbol : null))
+          .filter((symbol) => symbol !== null)
+      : [];
     const contextBytes = Buffer.byteLength(JSON.stringify(context), 'utf8');
     const startedAt = Number(clock());
     sequence += 1;
 
-    // A malformed or leaky context is a programming error: `buildTraderPrompt`
-    // throws, and nothing is sent and nothing is journaled as a call.
+    /**
+     * Finish an attempt that produced no decision.
+     *
+     * Cost record first, rejection second, acceptance never: a refused attempt
+     * is an audit fact even when it spent nothing, and `cost.spent` says which
+     * of the two it was.
+     *
+     * @param {string} status
+     * @param {readonly string[]} issues
+     * @param {{
+     *   symbol?: string | null,
+     *   responseText?: string | null,
+     *   promptBytes?: number,
+     *   promptVersion?: string,
+     *   promptText?: string,
+     *   transportDurationMs?: number | null,
+     *   usage?: object | null,
+     *   spent?: boolean,
+     * }} [detail]
+     */
+    const refuse = async (
+      status,
+      issues,
+      {
+        symbol = null,
+        responseText = null,
+        promptBytes: promptByteLength = 0,
+        promptVersion = TRADER_PROMPT_VERSION,
+        promptText: sentPrompt = '',
+        transportDurationMs: duration = null,
+        usage: usageRecord = null,
+        spent = false,
+      } = {},
+    ) => {
+      const telemetry = buildTelemetryRecord({
+        provider: providerId,
+        model,
+        promptVersion,
+        schemaVersion: TRADER_SCHEMA_VERSION,
+        snapshotId,
+        contextBytes,
+        promptBytes: promptByteLength,
+        wallTimeMs: Number(clock()) - startedAt,
+        transportDurationMs: duration,
+        usage: usageRecord,
+        promptText: sentPrompt,
+        responseText,
+        status,
+        decisionId: null,
+        issues,
+        spent,
+      });
+      await writeJournal(TRADER_DECISION_EVENT.CALL, { symbol, reason: status, metadata: telemetry });
+      await writeJournal(TRADER_DECISION_EVENT.REJECTED, {
+        symbol,
+        reason: status,
+        metadata: { ...telemetry, issues: telemetry.issues },
+      });
+      logger.warn('trader decision rejected', {
+        status,
+        provider: providerId,
+        ...(issues.length > 0 ? { first: issues[0] } : {}),
+      });
+      return Object.freeze({
+        ok: false,
+        status,
+        decision: null,
+        issues: Object.freeze([...issues]),
+        telemetry,
+      });
+    };
+
+    /**
+     * The symbol an answer names, in the only shape this service will journal:
+     * normalized like the context normalizes it, and bounded so a hostile answer
+     * cannot write a 4 KB "symbol" into the journal.
+     *
+     * @param {unknown} raw
+     * @returns {string | null}
+     */
+    const answeredSymbol = (raw) => {
+      const symbol = decisionSymbol(raw);
+      return symbol === null ? null : symbol.slice(0, 32);
+    };
+
+    // 1. The context itself is over the deployment's budget. The builder caps
+    //    what it assembles, but this seam does not trust its caller to have used
+    //    it, and a context that is too large is not sent at all.
+    if (contextBytes > maxContextBytes) {
+      return refuse(TRADER_DECISION_STATUS.CONTEXT_TOO_LARGE, [
+        `context is ${contextBytes} bytes; the budget is ${maxContextBytes}`,
+      ]);
+    }
+
+    // 2. A malformed or leaky context is a programming error: `buildTraderPrompt`
+    //    throws, and nothing is sent and nothing is journaled as a call.
     const prompt = buildTraderPrompt({
       context,
       position: request.position ?? null,
@@ -280,34 +464,22 @@ export function createTraderDecisionService(options) {
     const promptBytes = Buffer.byteLength(promptText, 'utf8');
 
     if (promptBytes > maxPromptBytes) {
-      const telemetry = buildTelemetryRecord({
-        provider: providerId,
-        model,
-        promptVersion: prompt.version,
-        schemaVersion: TRADER_SCHEMA_VERSION,
-        snapshotId,
-        contextBytes,
-        promptBytes,
-        wallTimeMs: Number(clock()) - startedAt,
-        transportDurationMs: null,
-        usage: null,
-        promptText,
-        responseText: null,
-        status: TRADER_DECISION_STATUS.PROMPT_TOO_LARGE,
-        decisionId: null,
-        issues: [`prompt is ${promptBytes} bytes; the budget is ${maxPromptBytes}`],
-      });
-      await writeJournal(TRADER_DECISION_EVENT.CALL, {
-        reason: TRADER_DECISION_STATUS.PROMPT_TOO_LARGE,
-        metadata: telemetry,
-      });
-      return Object.freeze({
-        ok: false,
-        status: TRADER_DECISION_STATUS.PROMPT_TOO_LARGE,
-        decision: null,
-        issues: Object.freeze(telemetry.issues),
-        telemetry,
-      });
+      return refuse(
+        TRADER_DECISION_STATUS.PROMPT_TOO_LARGE,
+        [`prompt is ${promptBytes} bytes; the budget is ${maxPromptBytes}`],
+        { promptBytes, promptVersion: prompt.version },
+      );
+    }
+
+    // 3. The Trader-layer budget. A slot is taken before the call, so a locally
+    //    refused attempt never spends one, and an attempt that reaches the
+    //    provider counts even if it fails (the provider may have billed it).
+    if (!reserveCallSlot()) {
+      return refuse(
+        TRADER_DECISION_STATUS.BUDGET_EXHAUSTED,
+        [`the Trader-layer budget of ${maxCallsPerHour} calls per rolling hour is exhausted`],
+        { promptBytes, promptVersion: prompt.version },
+      );
     }
 
     // ── the one outbound call ─────────────────────────────────────────────────
@@ -329,81 +501,77 @@ export function createTraderDecisionService(options) {
       };
     }
 
-    const wallTimeMs = Number(clock()) - startedAt;
     const transportDurationMs =
       typeof result?.durationMs === 'number' && Number.isFinite(result.durationMs) ? result.durationMs : null;
     const usage = result?.usage && typeof result.usage === 'object' ? result.usage : null;
 
-    /** @param {string} status @param {readonly string[]} issues @param {string | null} responseText */
-    const finishFailure = async (status, issues, responseText) => {
-      const telemetry = buildTelemetryRecord({
-        provider: providerId,
-        model,
-        promptVersion: prompt.version,
-        schemaVersion: TRADER_SCHEMA_VERSION,
-        snapshotId,
-        contextBytes,
-        promptBytes,
-        wallTimeMs,
-        transportDurationMs,
-        usage,
-        promptText,
-        responseText,
-        status,
-        decisionId: null,
-        issues,
-      });
-      await writeJournal(TRADER_DECISION_EVENT.CALL, { reason: status, metadata: telemetry });
-      await writeJournal(TRADER_DECISION_EVENT.REJECTED, {
-        symbol: typeof context.symbols?.[0]?.symbol === 'string' ? context.symbols[0].symbol : null,
-        reason: status,
-        metadata: { ...telemetry, issues: telemetry.issues },
-      });
-      logger.warn('trader decision rejected', { status, provider: providerId, ...(issues.length > 0 ? { first: issues[0] } : {}) });
-      return Object.freeze({
-        ok: false,
-        status,
-        decision: null,
-        issues: Object.freeze([...issues]),
-        telemetry,
-      });
+    /**
+     * What every branch after the call shares: the call was attempted, so the
+     * cost record is measured (or flagged as an estimate), and the prompt is
+     * what a token estimate is computed from.
+     */
+    const spentDetail = {
+      spent: true,
+      promptBytes,
+      promptVersion: prompt.version,
+      promptText,
+      transportDurationMs,
+      usage,
     };
 
     if (result === null || typeof result !== 'object' || result.ok !== true) {
       const reason = typeof result?.reason === 'string' ? result.reason : 'UNKNOWN';
       const detail = typeof result?.detail === 'string' && result.detail !== '' ? `: ${result.detail}` : '';
-      return finishFailure(TRADER_DECISION_STATUS.PROVIDER_ERROR, [`CODEX_${reason}${detail}`], null);
+      return refuse(TRADER_DECISION_STATUS.PROVIDER_ERROR, [`CODEX_${reason}${detail}`], spentDetail);
     }
 
     const responseText = typeof result.content === 'string' ? result.content : '';
     if (Buffer.byteLength(responseText, 'utf8') > maxResponseBytes) {
       // Hostile or runaway output: refuse before parsing anything.
-      return finishFailure(
+      return refuse(
         TRADER_DECISION_STATUS.INVALID_JSON,
         [`model response is ${Buffer.byteLength(responseText, 'utf8')} bytes; the cap is ${maxResponseBytes}`],
-        null,
+        { ...spentDetail, responseText },
       );
     }
 
     const parsed = parseTraderResponse(responseText, { maxBytes: maxResponseBytes });
     if (!parsed.ok) {
-      return finishFailure(TRADER_DECISION_STATUS.INVALID_JSON, parsed.issues, responseText);
+      return refuse(TRADER_DECISION_STATUS.INVALID_JSON, parsed.issues, { ...spentDetail, responseText });
     }
 
     const raw = /** @type {Record<string, unknown>} */ (parsed.value);
     if (snapshotId !== null && raw.snapshot_id !== snapshotId) {
-      return finishFailure(
+      return refuse(
         TRADER_DECISION_STATUS.SNAPSHOT_MISMATCH,
         [
           `decision.snapshot_id ${JSON.stringify(raw.snapshot_id)} does not match the snapshot that was sent (${JSON.stringify(snapshotId)})`,
         ],
-        responseText,
+        { ...spentDetail, responseText, symbol: answeredSymbol(raw) },
+      );
+    }
+
+    // The decision must be about an instrument the model was actually given:
+    // `snapshot_id` binds the answer to the context, `symbol` binds it to a row
+    // of that context. Without this, an answer about an instrument that was
+    // never sent — no candles, no precision limits, nothing the Risk Engine could
+    // price — would be accepted on the strength of a correctly echoed id.
+    if (!decisionMatchesSymbol(raw, contextSymbols)) {
+      const named = typeof raw.symbol === 'string' ? JSON.stringify(raw.symbol) : 'absent';
+      return refuse(
+        TRADER_DECISION_STATUS.SYMBOL_NOT_IN_CONTEXT,
+        [`decision.symbol ${named} is not one of the ${contextSymbols.length} symbols in the context that was sent`],
+        { ...spentDetail, responseText, symbol: answeredSymbol(raw) },
       );
     }
 
     const validated = validateTraderDecision(raw, { expectedSnapshotId: snapshotId });
     if (!validated.valid) {
-      return finishFailure(TRADER_DECISION_STATUS.CONTRACT_VIOLATION, validated.issues, responseText);
+      return refuse(TRADER_DECISION_STATUS.CONTRACT_VIOLATION, validated.issues, {
+        ...spentDetail,
+        responseText,
+        symbol: answeredSymbol(raw),
+      });
     }
 
     const receivedAt = Number(clock());
@@ -419,10 +587,10 @@ export function createTraderDecisionService(options) {
         expectedSnapshotId: snapshotId,
       });
     } catch (error) {
-      return finishFailure(
+      return refuse(
         TRADER_DECISION_STATUS.CONTRACT_VIOLATION,
         [error instanceof Error ? error.message : 'decision could not be finalised'],
-        responseText,
+        { ...spentDetail, responseText, symbol: answeredSymbol(raw) },
       );
     }
 
@@ -442,6 +610,7 @@ export function createTraderDecisionService(options) {
       status: TRADER_DECISION_STATUS.OK,
       decisionId,
       issues: [],
+      spent: true,
     });
     await writeJournal(TRADER_DECISION_EVENT.CALL, { symbol: decision.symbol, reason: 'OK', metadata: telemetry });
     await writeJournal(TRADER_DECISION_EVENT.ACCEPTED, {
@@ -471,5 +640,61 @@ export function createTraderDecisionService(options) {
     modelId: model,
     providerId,
     promptVersion: TRADER_PROMPT_VERSION,
+    /**
+     * Introspection for tests, health checks and audit records — the same shape
+     * the transport exposes for its own window.
+     */
+    stats: () =>
+      Object.freeze({
+        remainingCalls: remainingCalls(),
+        maxCallsPerHour,
+        maxContextBytes,
+      }),
+  });
+}
+
+/**
+ * Build the service from the reviewed Trader config, so the `AI_TRADER_*` values
+ * a deployment sets are the ones actually enforced.
+ *
+ * This exists because a parsed-but-unused setting is worse than an absent one:
+ * `AI_TRADER_MAX_CALLS_PER_HOUR` and `AI_TRADER_CONTEXT_MAX_BYTES` are advertised
+ * as ceilings, and this is the seam that has to hold them. Nothing here enables
+ * the feature — `config.enabled` is false unless the operator opted in.
+ *
+ * @param {{
+ *   config: { enabled: boolean, model: string, contextMaxBytes: number, maxCallsPerHour: number, timeoutMs: number },
+ *   transport: { complete: (request: object) => Promise<object> },
+ *   journal?: { record: (event: object) => Promise<void> | void } | null,
+ *   clock?: () => number,
+ *   logger?: object,
+ *   skills?: readonly object[],
+ *   reasoningEffort?: 'low' | 'medium' | 'high' | null,
+ * }} options
+ * @returns {ReturnType<typeof createTraderDecisionService>}
+ */
+export function createTraderDecisionServiceFromConfig(options) {
+  if (options === null || typeof options !== 'object') {
+    throw new ConfigError('createTraderDecisionServiceFromConfig requires an options object');
+  }
+  const config = options.config;
+  if (config === null || typeof config !== 'object') {
+    throw new ConfigError('createTraderDecisionServiceFromConfig requires a loaded Trader config', {
+      field: 'config',
+    });
+  }
+  return createTraderDecisionService({
+    enabled: config.enabled,
+    model: config.model,
+    transport: options.transport,
+    journal: options.journal ?? null,
+    clock: options.clock,
+    logger: options.logger,
+    skills: options.skills,
+    reasoningEffort: options.reasoningEffort ?? null,
+    // The two budgets the config advertises, enforced rather than merely parsed.
+    maxContextBytes: config.contextMaxBytes,
+    maxCallsPerHour: config.maxCallsPerHour,
+    timeoutMs: config.timeoutMs,
   });
 }

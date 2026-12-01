@@ -95,10 +95,47 @@ test('TRADER CONTEXT: the byte cap is enforced and reported, never exceeded sile
 
   assert.ok(payloadBytes(context) <= cap, `context is ${payloadBytes(context)} bytes, cap ${cap}`);
   assert.equal(context.truncated, true, 'a reduced context must say so');
-  assert.ok(context.omitted_symbols > 0, 'symbols were dropped and the count is reported');
   assert.ok(context.symbols.length >= 1);
   // The most liquid instrument survives every reduction.
   assert.equal(context.symbols[0].symbol, 'BTCUSDT');
+});
+
+test('TRADER CONTEXT: the ladder sheds per-symbol detail before it sheds an instrument', () => {
+  // Pinned between two ladder steps: full detail for all ten symbols does not
+  // fit a 8 KB cap, but a coarser summary of all ten does. The documented order
+  // — extra fields → extra timeframes → instrument limits → symbol count — says
+  // the instrument stays and the detail goes, because an instrument missing from
+  // the context cannot be decided on at all.
+  const full = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
+  assert.equal(full.symbols.length, 10);
+  assert.ok(payloadBytes(full) > 8192, 'the fixture must not already fit the tighter cap');
+
+  const tightened = buildTraderContext({ snapshots: topUniverse(), maxBytes: 8192, now: () => NOW });
+  assert.ok(payloadBytes(tightened) <= 8192);
+  assert.equal(tightened.symbols.length, 10, 'no instrument was dropped while a coarser summary would fit');
+  assert.equal(tightened.omitted_symbols, 0);
+  assert.equal(tightened.truncated, true, 'the removed detail is still reported');
+  assert.deepEqual(tightened.omitted_timeframes, ['5', '15'], 'timeframes were shed before instruments');
+  assert.equal(
+    tightened.symbols.every((symbol) => symbol.limits === undefined),
+    true,
+    'instrument limits were shed before instruments too',
+  );
+  assert.equal(
+    tightened.symbols.every((symbol) => Object.keys(symbol.timeframes).length === 2),
+    true,
+    'every symbol keeps its core timeframes',
+  );
+
+  // Only when the minimal per-symbol summary no longer fits does the symbol count
+  // start to shrink — and it shrinks from the tail of the ranking.
+  const minimal = buildTraderContext({ snapshots: topUniverse(), maxBytes: 2048, now: () => NOW });
+  assert.ok(payloadBytes(minimal) <= 2048);
+  assert.ok(minimal.symbols.length < 10, 'the cap cannot be met without dropping instruments');
+  assert.equal(minimal.omitted_symbols > 0, true);
+  assert.equal(minimal.omitted_symbols, 10 - minimal.symbols.length);
+  assert.equal(minimal.symbols[0].symbol, 'BTCUSDT');
+  assert.equal(minimal.symbols.every((symbol) => Object.keys(symbol.timeframes).length === 1), true);
 });
 
 test('TRADER CONTEXT: reduction is deterministic for the same cap', () => {

@@ -16,6 +16,8 @@ import {
   TRADER_ACTIONS,
   TRADER_DECISION_FIELDS,
   TRADER_SCHEMA_VERSION,
+  decisionMatchesSymbol,
+  decisionSymbol,
   finalizeTraderDecision,
   parseTraderResponse,
   validateTraderDecision,
@@ -391,4 +393,22 @@ test('TRADER CONTRACT: the Codex output projection requires every property', () 
 test('TRADER CONTRACT: a symbol must be an instrument id, not free text', () => {
   assert.ok(issuesOf(entryDecision({ symbol: 'btc usdt; drop' })).some((issue) => issue.includes('upper-case instrument id')));
   assert.equal(validateTraderDecision(entryDecision({ symbol: 'btcusdt' })).valid, true);
+});
+
+test('TRADER CONTRACT: the symbol guard binds an answer to the symbols that were sent', () => {
+  for (const decision of [{ symbol: 'BTCUSDT' }, { symbol: ' btcusdt ' }]) {
+    assert.equal(decisionSymbol(decision), 'BTCUSDT', 'the symbol is normalized the way the context normalizes it');
+    assert.equal(decisionMatchesSymbol(decision, 'BTCUSDT'), true);
+    assert.equal(decisionMatchesSymbol(decision, ['ETHUSDT', 'BTCUSDT']), true);
+    assert.equal(decisionMatchesSymbol(decision, ['ETHUSDT']), false);
+  }
+
+  assert.equal(decisionMatchesSymbol({ symbol: 'NOTINCONTEXTUSDT' }, ['BTCUSDT', 'ETHUSDT']), false);
+  assert.equal(decisionMatchesSymbol({ symbol: 'BTCUSDT' }, []), false, 'an empty context accepts nothing');
+  assert.equal(decisionMatchesSymbol({ symbol: 'BTCUSDT' }, undefined), false);
+  assert.equal(decisionMatchesSymbol(null, 'BTCUSDT'), false);
+  assert.equal(decisionMatchesSymbol({ symbol: 7 }, 'BTCUSDT'), false);
+  assert.equal(decisionMatchesSymbol({}, 'BTCUSDT'), false);
+  assert.equal(decisionSymbol({}), null);
+  assert.equal(decisionSymbol('BTCUSDT'), null);
 });
