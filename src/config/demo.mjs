@@ -29,4 +29,3 @@ export function assertDemoRestBaseUrl(baseUrl) {
   if (normalized !== DEMO_REST_BASE_URL) throw new ConfigError(`Demo REST base URL must be ${DEMO_REST_BASE_URL}; mainnet and testnet are refused.`, { field: 'baseUrl', value: baseUrl });
   return normalized;
 }
-
