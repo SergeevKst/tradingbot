@@ -290,6 +290,15 @@ inject a JSON outcome sequence with `PAPER_ENGINE_SCRIPTED_TRADER_FILE` for an
 offline PAPER scenario; this is not a model transport and never reads model or
 exchange credentials. The injected seam is also used by tests to model outages.
 
+The acceptance suite includes `test/paper-engine-crash.test.mjs`, which starts a
+real child Node process with a persisted `PaperSession`, waits for an admitted
+PAPER position, then terminates it with `SIGKILL` (no graceful shutdown). A new
+process restores the same state and journal, immediately refreshes fee-aware
+protection, preserves the entry-dedupe key, reconstructs the spent AI budget,
+and honors an on-disk kill-switch file. This is intentionally distinct from the
+in-process engine recovery test: it verifies the process boundary and durable
+files without network, exchange credentials, or model inference.
+
 Remaining for Stage C/D: Demo execution capability and exchange-side protection,
 real provider composition guarded by its existing configuration, and the
 owner-triggered Auditor/skill lifecycle. No LIVE execution path is introduced.
