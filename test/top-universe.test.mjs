@@ -27,9 +27,9 @@ test('TOP_UNIVERSE: every selected symbol gets every timeframe; no partial cycle
   const marketData = createTopUniverseMarketData({ adapter, limit: 3, timeframes: ['1', '240'], candleLimit: 2 });
   const snapshots = await marketData.getSnapshots();
   assert.equal(snapshots.length, 3);
-  assert.deepEqual(Object.keys(snapshots[0].candles_by_timeframe), ['1', '240']);
+  assert.deepEqual(Object.keys(snapshots[0].candlesByTimeframe), ['1', '240']);
   assert.equal(calls.length, 6);
-  assert.deepEqual(ENGINE_TIMEFRAMES, ['1', '5', '15', '60', '240']);
+  assert.deepEqual(ENGINE_TIMEFRAMES, ['1', '3', '5', '15', '60', '240']);
 });
 
 test('TOP_UNIVERSE: incomplete universe and candles fail closed', async () => {

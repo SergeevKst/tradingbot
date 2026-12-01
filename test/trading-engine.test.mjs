@@ -127,3 +127,25 @@ test('ENGINE: model outage backs off exponentially without stopping deterministi
   assert.deepEqual(delays, [20, 40, 40]);
   assert.equal(engine.state().running, false);
 });
+
+test('ENGINE: confirmed entry re-invokes Trader and applies UPDATE_TP as exchange protection', async () => {
+  const calls = [];
+  const entered = {
+    decision_id: 'entry-then-tp', symbol: 'BTCUSDT', hypothesis: 'entry', action: 'ENTER_LONG',
+    entry_price: 100, stop_loss: 99, take_profit: 104, confidence: 0.8, trade_plan: plan,
+    invalidation_conditions: [], reevaluation_triggers: [],
+  };
+  const updateTp = { action: 'UPDATE_TP', take_profit: 105 };
+  const openPosition = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 };
+  const session = {
+    journal: { record: async () => {}, read: async () => ({ events: [] }) },
+    onMarketUpdate: async () => ({ closed: [], updated: 0 }), getOpenPositions: async () => [],
+    getPosition: async () => openPosition, killSwitchState: () => ({ engaged: false }),
+    submit: async () => ({ executed: true }),
+    modifyPositionProtection: async (input) => calls.push(input),
+  };
+  const replies = [{ ok: true, decision: entered }, { ok: true, decision: updateTp }];
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot(100)] }, trader: { decide: async () => replies.shift() }, now: () => NOW });
+  assert.equal((await engine.cycle()).entry.status, 'ENTERED');
+  assert.deepEqual(calls, [{ symbol: 'BTCUSDT', takeProfit: 105 }]);
+});

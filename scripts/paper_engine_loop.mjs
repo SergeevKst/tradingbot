@@ -10,6 +10,9 @@ import { createRestMarketDataAdapter } from '../src/market/rest-market-data-adap
 import { createTopUniverseMarketData } from '../src/market/top-universe.mjs';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
 import { createScriptedTrader } from '../src/ai/scripted-trader.mjs';
+import { createCodexCliTransport } from '../src/providers/codex/codex-cli-transport.mjs';
+import { loadTraderProviderConfig } from '../src/config/codex.mjs';
+import { createTraderDecisionServiceFromConfig } from '../src/ai/trader-decision-service.mjs';
 import { createLogger } from '../src/util/logger.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -31,9 +34,31 @@ export async function runPaperEngineLoop(dependencies = {}) {
   });
   const publicAdapter = dependencies.publicAdapter ?? createRestMarketDataAdapter({ baseUrl: config.bybitBaseUrl, category: config.paper.market.category, timeoutMs: config.paper.market.requestTimeoutMs });
   const marketData = dependencies.marketData ?? createTopUniverseMarketData({ adapter: publicAdapter, limit: config.engine.topN, candleLimit: config.paper.market.defaultCandleLimit });
-  const trader = dependencies.trader ?? (config.engine.scriptedTraderFile === ''
-    ? { decide: async () => ({ ok: false, status: 'DISABLED' }) }
-    : createScriptedTrader(JSON.parse(await readFile(config.engine.scriptedTraderFile, 'utf8'))));
+  let trader = dependencies.trader;
+  let traderName = 'injected';
+  if (!trader && config.engine.scriptedTraderFile !== '') {
+    trader = createScriptedTrader(JSON.parse(await readFile(config.engine.scriptedTraderFile, 'utf8')));
+    traderName = 'scripted';
+  }
+  if (!trader) {
+    const traderConfig = (dependencies.loadTraderProviderConfig ?? loadTraderProviderConfig)();
+    if (!traderConfig.enabled) {
+      throw new Error('paper:loop requires AI_TRADER_ENABLED=true or ENGINE_SCRIPTED_TRADER_FILE; refusing to run a disabled Trader.');
+    }
+    const transport = (dependencies.createCodexCliTransport ?? createCodexCliTransport)({
+      command: traderConfig.command ?? 'codex',
+      timeoutMs: traderConfig.timeoutMs,
+      maxCallsPerHour: traderConfig.maxCallsPerHour,
+      logger,
+    });
+    trader = (dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig)({
+      config: traderConfig,
+      transport,
+      journal: session.journal,
+      logger,
+    });
+    traderName = `codex:${traderConfig.model}`;
+  }
 
   // This hook is called at cycle start and again directly before submit, closing
   // the race where the operator creates the file during provider evaluation.
@@ -74,7 +99,7 @@ export async function runPaperEngineLoop(dependencies = {}) {
     process.once('SIGINT', () => { void shutdown('SIGINT'); });
     process.once('SIGTERM', () => { void shutdown('SIGTERM'); });
   }
-  logger.info('paper loop started', { topN: config.engine.topN, intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, trader: config.engine.scriptedTraderFile === '' ? 'disabled' : 'scripted', realOrdersPlaced: 0 });
+  logger.info('paper loop started', { topN: config.engine.topN, intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, trader: traderName, realOrdersPlaced: 0 });
   await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });
   return engine;
 }

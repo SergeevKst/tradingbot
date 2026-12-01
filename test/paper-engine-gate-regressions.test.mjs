@@ -120,3 +120,22 @@ test('GATE M1: paper:loop composition root uses durable budgets and configured e
   assert.equal(calls, 0, 'replayed hourly/daily/cost budget blocks the real loop before a provider call');
   assert.deepEqual(delays, [10, 10]);
 });
+
+test('PAPER LOOP: without a scripted fixture, the Codex-backed Trader is composed and named', async () => {
+  const logs = [];
+  let engine;
+  await runPaperEngineLoop({
+    config: loopConfig({}), session: loopSession(), publicAdapter: {}, marketData: { getSnapshots: async () => [snap(100)] },
+    logger: { ...quiet, info: (message, fields) => logs.push([message, fields]) }, installSignalHandlers: false,
+    exists: async () => false, loadTraderProviderConfig: () => ({ enabled: true, model: 'gpt-6.1-sol', timeoutMs: 1, maxCallsPerHour: 1 }),
+    createCodexCliTransport: (options) => ({ options, complete: async () => ({ ok: false, reason: 'TEST' }) }),
+    createTraderDecisionServiceFromConfig: ({ config, transport }) => ({ decide: async () => ({ ok: false, status: 'PROVIDER_ERROR', telemetry: { cost: { spent: false } } }), config, transport }),
+    createTradingEngine: (options) => {
+      engine = { recover: async () => {}, stop() {}, run: async () => {} };
+      assert.equal(options.trader.config.model, 'gpt-6.1-sol');
+      return engine;
+    },
+  });
+  assert.ok(logs.some(([message, fields]) => message === 'paper loop started' && fields.trader === 'codex:gpt-6.1-sol'));
+  assert.ok(engine);
+});

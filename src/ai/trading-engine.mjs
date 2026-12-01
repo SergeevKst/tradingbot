@@ -181,7 +181,7 @@ export function createTradingEngine(options) {
     return result.events;
   }
 
-  async function askTrader(snapshots, position = null, update = false) {
+  async function askTrader(snapshots, position = null, update = false, eventOnly = false) {
     let context;
     try {
       const refusal = budgetRefusal(budget, options.budget);
@@ -199,8 +199,11 @@ export function createTradingEngine(options) {
       if (!outcome?.ok || !outcome.decision) return { status: outcome?.status ?? 'NO_DECISION' };
       const decision = outcome.decision;
       if (position !== null && update) {
+        if (eventOnly) return { status: `EVENT_${decision.action}` };
         if (decision.action === TRADER_ACTION.UPDATE_SL) {
           await session.modifyPositionProtection({ symbol: position.symbol, stopLoss: decision.stop_loss });
+        } else if (decision.action === TRADER_ACTION.UPDATE_TP) {
+          await session.modifyPositionProtection({ symbol: position.symbol, takeProfit: decision.take_profit });
         } else if (decision.action === TRADER_ACTION.PARTIAL_CLOSE && typeof session.reducePosition === 'function') {
           await session.reducePosition({ symbol: position.symbol, quantity: position.quantity * decision.close_fraction, market: snapshots[0], reason: 'TRADER_PARTIAL_CLOSE' });
         } else if (decision.action === TRADER_ACTION.CLOSE) {
@@ -241,6 +244,11 @@ export function createTradingEngine(options) {
           reevaluation_triggers: decision.reevaluation_triggers,
           fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false,
         });
+        // The position is now live. Ask the same Trader again in update mode so
+        // it can react to the confirmed exchange/session state, but never admit
+        // a second entry from this lifecycle event.
+        const opened = await session.getPosition?.(decision.symbol);
+        if (opened) await askTrader([snapshot], opened, true);
       }
       return { status: admitted.executed ? 'ENTERED' : 'RISK_REFUSED', admitted };
     } catch (error) {
@@ -265,12 +273,26 @@ export function createTradingEngine(options) {
     // A ranked multi-symbol universe is atomic: trading on a surviving subset
     // would let an incomplete market cycle change the selection/context.
     if (usable.length !== snapshots.length || usable.length < minSnapshots) return { status: 'STALE_SNAPSHOT' };
-    for (const snapshot of usable) await session.onMarketUpdate(snapshot);
+    const marketOutcomes = [];
+    for (const snapshot of usable) marketOutcomes.push([snapshot, await session.onMarketUpdate(snapshot)]);
     const positions = await session.getOpenPositions();
     const events = [];
     for (const position of positions) {
       const snapshot = usable.find((item) => item.symbol === position.symbol);
-      if (snapshot) events.push(...(await executePlan(position, snapshot)));
+      if (snapshot) {
+        const positionEvents = await executePlan(position, snapshot);
+        events.push(...positionEvents);
+        if (positionEvents.some((event) => event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE)) {
+          const currentPosition = await session.getPosition?.(position.symbol);
+          if (currentPosition) await askTrader([snapshot], currentPosition, true);
+        }
+      }
+    }
+    // A stop or take-profit can close a position during the market update before
+    // plan execution sees it. Notify the Trader in event-only update mode: it
+    // records a fresh decision but cannot reopen exposure from a close event.
+    for (const [snapshot, outcome] of marketOutcomes) {
+      for (const closed of outcome?.closed ?? []) await askTrader([snapshot], closed, true, true);
     }
     const entry = await askTrader(usable);
     return { status: 'OK', events, entry };

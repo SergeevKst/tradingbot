@@ -46,7 +46,7 @@ export const DEFAULT_TRADER_CONTEXT_BYTES = 16 * 1024;
 export const DEFAULT_TRADER_CONTEXT_SYMBOLS = 10;
 
 /** Timeframes, in ascending order, that may appear in the context. */
-export const TRADER_CONTEXT_TIMEFRAMES = Object.freeze(['1', '5', '15', '60', '240']);
+export const TRADER_CONTEXT_TIMEFRAMES = Object.freeze(['1', '3', '5', '15', '60', '240']);
 
 /**
  * The deterministic reduction ladder. Each step removes information the model

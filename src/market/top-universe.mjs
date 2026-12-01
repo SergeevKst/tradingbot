@@ -4,7 +4,7 @@
  */
 import { ConfigError } from '../config/config-error.mjs';
 
-export const ENGINE_TIMEFRAMES = Object.freeze(['1', '5', '15', '60', '240']);
+export const ENGINE_TIMEFRAMES = Object.freeze(['1', '3', '5', '15', '60', '240']);
 
 function finitePositive(value) {
   const number = Number(value);
@@ -55,7 +55,7 @@ export function createTopUniverseMarketData(options) {
       }
       return Object.freeze({
         ...base,
-        candles_by_timeframe: Object.freeze(Object.fromEntries(candleSets)),
+        candlesByTimeframe: Object.freeze(Object.fromEntries(candleSets)),
         // The compact context currently consumes `candles`; preserve its expected
         // primary timeframe while retaining all fetched data for indicator users.
         candleTimeframe: String(timeframes[0]),
