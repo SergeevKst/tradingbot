@@ -9,6 +9,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { readJournal } from '../../state/journal.mjs';
+import { ensureDirectory, writeExclusive as writeArtifactExclusive } from '../../state/jsonl-file.mjs';
 
 const MAX_REPORT_BYTES = 64 * 1024;
 const SECRET_VALUE = /(?:sk-[A-Za-z0-9_-]{12,}|(?:api|secret|token|password|authorization|signature|private)[=:]\s*[^\s,;]{6,})/gi;
@@ -85,7 +86,7 @@ async function assertWritableProposalRoot(proposalsDir, forbiddenDirs) {
     const resolved = path.resolve(forbidden);
     if (root === resolved || root.startsWith(`${resolved}${path.sep}`)) fail('proposal output must not be inside an engine journal or state directory');
   }
-  await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  await ensureDirectory(path.join(root, '.audit-directory-sentinel'));
   const stat = await fs.lstat(root);
   if (!stat.isDirectory() || stat.isSymbolicLink()) fail('proposal directory must be a real directory');
   return root;
@@ -94,7 +95,7 @@ async function assertWritableProposalRoot(proposalsDir, forbiddenDirs) {
 async function writeExclusive(file, value) {
   const body = `${JSON.stringify(value)}\n`;
   if (Buffer.byteLength(body, 'utf8') > MAX_REPORT_BYTES) fail('report exceeds the bounded output size');
-  await fs.writeFile(file, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  await writeArtifactExclusive(file, body);
 }
 
 function parseModelReport(response) {

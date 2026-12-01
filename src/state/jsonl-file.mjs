@@ -53,6 +53,17 @@ export async function appendLine(filePath, line, fs) {
   await impl.appendFile(filePath, `${line}\n`, 'utf8');
 }
 
+/** Write a new bounded artifact once; never overwrite a prior proposal/report. */
+export async function writeExclusive(filePath, contents, fs) {
+  const impl = fs ?? defaultFs;
+  const handle = await impl.open(filePath, 'wx', 0o600);
+  try {
+    await handle.writeFile(contents, 'utf8');
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Read a file's non-empty lines.
  *

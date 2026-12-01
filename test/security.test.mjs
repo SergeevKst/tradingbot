@@ -555,6 +555,7 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/adapters/bybit/rest-market-data-adapter.mjs',
     'src/adapters/bybit/websocket-client.mjs',
     'src/ai/ai-provider.mjs',
+    'src/ai/auditor/auditor.mjs',
     'src/ai/analysis-schema.mjs',
     'src/ai/context-builder.mjs',
     'src/ai/coordination/control-store.mjs',

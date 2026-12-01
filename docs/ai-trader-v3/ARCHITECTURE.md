@@ -308,3 +308,30 @@ Remaining for Stage C/D: Demo execution capability and exchange-side protection,
 real provider composition guarded by its existing configuration, and the
 owner-triggered Auditor/skill lifecycle. No LIVE execution path is introduced.
 
+## 13. Stage D record (journal-only, owner-triggered)
+
+`src/ai/auditor/auditor.mjs` converts a JSONL journal into a deterministic,
+compact aggregate before exactly one stateless injected transport call. The
+aggregate carries outcomes, plan deviations, refusal reasons, kill-switch events
+and AI metering; raw journal records and chat history never enter the prompt.
+Unreadable journals, corrupt middle records and corrupted tails fail closed.
+
+Reports and immutable `{id, version, parentVersion, target, contentRef,
+rationale}` proposals go only into a separate `proposals/audits/` directory;
+the journal and engine state are never writable by Auditor code. Static guards
+pin the absence of execution/session/risk/demo/live imports and exchange
+credential environment reads. Credential-shaped report values are redacted.
+
+Operators run `node scripts/audit_run.mjs JOURNAL --proposals-dir DIR
+--stub-response RESPONSE.json` for hermetic review, inspect the result, and use
+`node scripts/audit_apply.mjs PROPOSAL_ID --confirm --proposals-dir DIR
+--control-dir CONTROL --descriptor RELEASE.json --transition-id UUID` to begin
+the existing owner-controlled release barrier. Roll back with `node
+scripts/audit_rollback.mjs VERSION --control-dir CONTROL --descriptor
+PREVIOUS_RELEASE.json --transition-id UUID`. These commands delegate to the
+existing release-state/generation-fencing path; audit runs never auto-apply.
+
+Known gap by design: no production transport composition and no live-loop
+integration are introduced in this stage. The Auditor cannot alter
+`src/config/risk.mjs`, credentials, or any order path.
+
