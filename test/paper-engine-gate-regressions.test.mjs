@@ -67,6 +67,42 @@ test('GATE M4: a kill switch engaged after cycle start blocks admission before R
   assert.equal(submitted, 0);
 });
 
+test('GATE M4: a kill switch engaged during ENTRY_DEDUPE reservation releases it and blocks submit', async () => {
+  let engaged = false;
+  let submitted = 0;
+  let flipDuringFirstReservation = true;
+  const events = [];
+  const decision = { decision_id: 'await-gap', symbol: 'BTCUSDT', hypothesis: 'await-gap', action: 'ENTER_LONG', entry_price: 100, stop_loss: 99, take_profit: 104, confidence: 0.8, trade_plan: plan, invalidation_conditions: [], reevaluation_triggers: [] };
+  const session = {
+    journal: {
+      record: async (event) => {
+        events.push(event);
+        if (event.metadata.kind === 'ENTRY_DEDUPE' && flipDuringFirstReservation) {
+          engaged = true;
+          flipDuringFirstReservation = false;
+        }
+      },
+      read: async () => ({ events }),
+    },
+    onMarketUpdate: async () => {}, getOpenPositions: async () => [], killSwitchState: () => ({ engaged }),
+    submit: async () => { submitted += 1; return { executed: true }; },
+  };
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snap(100)] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW });
+  await engine.recover();
+  assert.equal((await engine.cycle()).entry.status, 'KILL_SWITCH');
+  assert.equal(submitted, 0, 'the admission-boundary guard must prevent submit after the reservation await');
+  assert.deepEqual(events.map((event) => [event.reason, event.metadata.kind]), [
+    ['ENTRY_DEDUPE', 'ENTRY_DEDUPE'],
+    ['KILL_SWITCH', 'ENTRY_DEDUPE_RELEASED'],
+  ]);
+
+  engaged = false;
+  assert.equal((await engine.cycle()).entry.status, 'ENTERED', 'released dedupe state permits a clean next cycle');
+  assert.equal(submitted, 1);
+  const recovered = createTradingEngine({ session, marketData: { getSnapshots: async () => [snap(100)] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW });
+  assert.equal((await recovered.recover()).entries, 1, 'the journal replay agrees with the current submitted reservation');
+});
+
 function loopConfig(limits) {
   return { tradingMode: 'PAPER', bybitBaseUrl: 'https://example.invalid', risk: { initialCapitalUsd: 340 }, paper: { takerFeeRate: 0, exitFeeRate: 0, persist: false, stateFile: 'state', journalFile: 'journal', market: { category: 'linear', requestTimeoutMs: 1, defaultCandleLimit: 1 } }, engine: { topN: 1, intervalMs: 10, maxBackoffMs: 40, snapshotMaxAgeMs: 30_000, killSwitchFile: 'kill', scriptedTraderFile: '', ...limits } };
 }

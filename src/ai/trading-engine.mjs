@@ -65,6 +65,7 @@ export function replayTradingEngine(events) {
       plans.set(meta.symbol, meta.state);
     }
     if (event?.eventType === JOURNAL_EVENT.TRADE_PLAN_ACTION && meta?.kind === 'ENTRY_DEDUPE' && typeof meta.key === 'string') entries.add(meta.key);
+    if (event?.eventType === JOURNAL_EVENT.TRADE_PLAN_ACTION && meta?.kind === 'ENTRY_DEDUPE_RELEASED' && typeof meta.key === 'string') entries.delete(meta.key);
     if (event?.eventType === JOURNAL_EVENT.POSITION_CLOSED && typeof event.symbol === 'string') plans.delete(event.symbol);
   }
   return Object.freeze({ plans, entries });
@@ -215,6 +216,17 @@ export function createTradingEngine(options) {
       entryKeys.add(key);
       await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, decision.symbol, 'ENTRY_DEDUPE', { kind: 'ENTRY_DEDUPE', key });
       const snapshot = snapshots.find((item) => item.symbol === decision.symbol);
+      // This is the final, synchronous admission guard: every await needed to
+      // reserve the entry has completed, and no await occurs before submit.
+      // If the switch engaged during that reservation, release it durably so a
+      // later cycle or recovery can retry cleanly after operator release.
+      if (session.killSwitchState?.().engaged) {
+        entryKeys.delete(key);
+        await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, decision.symbol, 'KILL_SWITCH', {
+          kind: 'ENTRY_DEDUPE_RELEASED', key, admission: 'KILL_SWITCH',
+        });
+        return { status: 'KILL_SWITCH' };
+      }
       const admitted = await session.submit({ proposal: decisionToProposal(decision, now()), market: snapshot });
       if (admitted.executed) {
         await persistPlan(decision.symbol, {
