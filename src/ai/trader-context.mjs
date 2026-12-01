@@ -143,7 +143,7 @@ export function candleSeriesByTimeframe(snapshot) {
  * @returns {typeof entries}
  */
 export function rankSymbols(entries) {
-  const scored = entries.map((entry, index) => {
+  const scored = entries.map((entry) => {
     const snapshot = entry.snapshot;
     const turnover = finiteOrNull(snapshot?.turnover24hUsd ?? snapshot?.turnover24h);
     let score;
@@ -154,13 +154,15 @@ export function rankSymbols(entries) {
       const price = finiteOrNull(snapshot?.lastPrice ?? snapshot?.markPrice);
       score = volume !== null && price !== null ? volume * price : null;
     }
-    return { entry, index, score };
+    return { entry, score };
   });
   scored.sort((left, right) => {
     if (left.score !== null && right.score !== null && left.score !== right.score) return right.score - left.score;
     if (left.score !== null && right.score === null) return -1;
     if (left.score === null && right.score !== null) return 1;
-    if (left.index !== right.index) return left.index - right.index;
+    // Ties break by symbol, never by input order: the ranking — and therefore
+    // the snapshot_id — must not depend on how the caller happened to order its
+    // snapshots.
     return left.entry.symbol.localeCompare(right.entry.symbol);
   });
   return scored.map((item) => item.entry);

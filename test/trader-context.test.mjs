@@ -148,6 +148,17 @@ test('TRADER CONTEXT: symbols are ranked by traded value, and maxSymbols is hono
   assert.deepEqual(ranked.map((entry) => entry.symbol), ['B', 'A', 'C']);
 });
 
+test('TRADER CONTEXT: the ranking, and therefore the id, ignores input order', () => {
+  const universe = topUniverse();
+  const forward = buildTraderContext({ snapshots: universe, now: () => NOW });
+  const reversed = buildTraderContext({ snapshots: [...universe].reverse(), now: () => NOW });
+  assert.deepEqual(
+    reversed.symbols.map((symbol) => symbol.symbol),
+    forward.symbols.map((symbol) => symbol.symbol),
+  );
+  assert.equal(reversed.snapshot_id, forward.snapshot_id);
+});
+
 test('TRADER CONTEXT: duplicate symbols are collapsed, not double-counted', () => {
   const snapshot = snapshotFor({ symbol: 'BTCUSDT', price: 86000 });
   const context = buildTraderContext({ snapshots: [snapshot, snapshot], now: () => NOW });
