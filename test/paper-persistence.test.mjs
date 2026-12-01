@@ -8,7 +8,7 @@
  */
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 
 import { loadPaperState, savePaperState, resetPaperState, createStateStore, STATE_SCHEMA_VERSION, CorruptStateError, validatePersistedState } from '../src/state/state-store.mjs';
 import { createPaperAccountState, validatePaperAccountState } from '../src/state/paper-account.mjs';
@@ -195,6 +195,9 @@ test('RESET: a reset account starts fresh at the configured equity', async () =>
     assert.ok(traded.equityUsd !== 340 || traded.positions.length > 0);
 
     await resetPaperState({ filePath: paths.stateFile, confirmed: true });
+    // A deliberate account reset removes both sides of the durable pair. A
+    // journal without its state is now correctly refused at startup.
+    await rm(paths.journalFile, { force: true });
 
     const fresh = await (await restart()).getAccountState();
     assert.equal(fresh.equityUsd, 340);

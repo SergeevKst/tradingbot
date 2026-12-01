@@ -142,7 +142,17 @@ export async function buildPaperSessionApi(options) {
   let restored = false;
 
   if (persist) {
+    // A journal proves this is not a new account. Starting fresh without its
+    // state would erase limits and position accounting, so refuse before any
+    // adapter can admit a trade. A truncated tail is also not recoverable.
+    const journalState = await journal.read();
+    if (journalState.skippedTail) {
+      throw new ConfigError('Paper startup refused: journal has a truncated final record; repair or reset it explicitly before trading.', { field: 'journal' });
+    }
     const loaded = await loadPaperState({ filePath: options.paths.stateFile, fs, logger });
+    if (loaded.kind === 'fresh' && journalState.events.length > 0) {
+      throw new ConfigError('Paper startup refused: state file is missing while the journal is nonempty; restore or reset both explicitly before trading.', { field: 'stateFile' });
+    }
     if (loaded.kind === 'restored') {
       account = loaded.state.account;
       daily = loaded.state.daily;

@@ -76,6 +76,7 @@ export function replayTradingEngine(events) {
  *  journal?: { record: Function }, fees?: object, now?: () => number,
  *  maxSnapshotAgeMs?: number, minSnapshots?: number, contextMaxSymbols?: number, logger?: object,
  *  sleep?: (ms: number) => Promise<void>, random?: () => number,
+ *  beforeCycle?: () => Promise<void>, beforeSubmit?: () => Promise<void>,
  *  budget?: { maxCallsPerHour?: number, maxCallsPerDay?: number, maxCostPerDay?: number }
  * }} options
  */
@@ -108,13 +109,19 @@ export function createTradingEngine(options) {
   async function recover() {
     if (!journal?.read) return { plans: 0, entries: 0 };
     recovering = true;
-    const { events } = await journal.read();
-    const replay = replayTradingEngine(events);
-    for (const [symbol, plan] of replay.plans) plans.set(symbol, plan);
-    for (const key of replay.entries) entryKeys.add(key);
-    budget = replayEngineBudget(events, now());
-    recovering = false;
-    return { plans: plans.size, entries: entryKeys.size, budget: { ...budget } };
+    try {
+      const { events, skippedTail = false } = await journal.read();
+      if (skippedTail) {
+        throw new ConfigError('Trading engine recovery refused: journal has a truncated final record; repair or reset it explicitly before trading.', { field: 'journal' });
+      }
+      const replay = replayTradingEngine(events);
+      for (const [symbol, plan] of replay.plans) plans.set(symbol, plan);
+      for (const key of replay.entries) entryKeys.add(key);
+      budget = replayEngineBudget(events, now());
+      return { plans: plans.size, entries: entryKeys.size, budget: { ...budget } };
+    } finally {
+      recovering = false;
+    }
   }
 
   async function executePlan(position, snapshot) {
@@ -131,31 +138,40 @@ export function createTradingEngine(options) {
       reevaluation_triggers: planState.reevaluation_triggers,
       fired_keys: planState.fired_keys,
     });
-    const next = {
+    let next = {
       ...planState,
-      fired_keys: [...new Set([...planState.fired_keys, ...result.fired_keys])],
-      breakeven_applied: result.next_state.breakevenApplied,
-      trailing_active: result.next_state.trailingActive,
-      partial_closed: result.next_state.partialClosed,
+      fired_keys: [...planState.fired_keys],
     };
-    await persistPlan(position.symbol, next); // persist before non-idempotent action
     for (const event of result.events) {
+      let operation;
       if (event.type === TRADE_PLAN_EVENT.MOVE_STOP || event.type === TRADE_PLAN_EVENT.TRAIL_STOP) {
-        await session.modifyPositionProtection({ symbol: position.symbol, stopLoss: event.price });
+        operation = await session.modifyPositionProtection({ symbol: position.symbol, stopLoss: event.price });
+        if (operation?.ok === false) continue;
+        next = { ...next, ...(event.type === TRADE_PLAN_EVENT.MOVE_STOP
+          ? { breakeven_applied: true }
+          : { trailing_active: true }) };
       } else if (event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE) {
         if (typeof session.reducePosition !== 'function') throw new ConfigError('PAPER session must expose reducePosition for a plan partial close');
-        await session.reducePosition({
+        operation = await session.reducePosition({
           symbol: position.symbol,
           quantity: position.quantity * event.size_pct,
           market: snapshot,
           reason: 'TRADE_PLAN_PARTIAL_CLOSE',
         });
+        if (operation?.ok === false) continue;
+        next = { ...next, partial_closed: true };
       } else if (event.type === TRADE_PLAN_EVENT.MAX_HOLD_EXPIRED || event.type === TRADE_PLAN_EVENT.INVALIDATED) {
-        await session.closePosition({ symbol: position.symbol, market: snapshot, reason: event.type });
+        operation = await session.closePosition({ symbol: position.symbol, market: snapshot, reason: event.type });
+        if (operation?.ok === false) continue;
+        if (typeof event.key === 'string') next = { ...next, fired_keys: [...new Set([...next.fired_keys, event.key])] };
       } else if (event.type === TRADE_PLAN_EVENT.REEVALUATE) {
         await record(JOURNAL_EVENT.TRADE_PLAN_REEVALUATE, position.symbol, event.reason, { event });
         await askTrader([snapshot], position, true);
+        continue;
       }
+      // Completion is journaled and made durable only after the session confirms
+      // the mechanical operation. Explicit { ok: false } stays pending.
+      await persistPlan(position.symbol, next);
       await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, position.symbol, event.type, { event });
     }
     return result.events;
@@ -192,6 +208,10 @@ export function createTradingEngine(options) {
       if (update || session.killSwitchState?.().engaged) return { status: update ? 'UPDATE_NO_ENTRY' : 'KILL_SWITCH' };
       const key = entryDedupeKey(decision);
       if (entryKeys.has(key)) return { status: 'DUPLICATE_ENTRY' };
+      // A file-backed kill switch may have appeared while the provider was
+      // deciding. Re-check at the admission boundary, not only at cycle start.
+      await options.beforeSubmit?.();
+      if (session.killSwitchState?.().engaged) return { status: 'KILL_SWITCH' };
       entryKeys.add(key);
       await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, decision.symbol, 'ENTRY_DEDUPE', { kind: 'ENTRY_DEDUPE', key });
       const snapshot = snapshots.find((item) => item.symbol === decision.symbol);
@@ -219,6 +239,7 @@ export function createTradingEngine(options) {
 
   async function cycle() {
     if (recovering) return { status: 'RECOVERING' };
+    await options.beforeCycle?.();
     const snapshots = await options.marketData.getSnapshots();
     if (!Array.isArray(snapshots) || snapshots.length < minSnapshots) return { status: 'INCOMPLETE_SNAPSHOT' };
     const current = now();

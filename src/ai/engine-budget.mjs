@@ -8,11 +8,20 @@ export function replayEngineBudget(events, now = Date.now()) {
   const hourAgo = now - 3_600_000;
   const dayAgo = now - 86_400_000;
   const attempts = [];
+  const seenDecisionIds = new Set();
   for (const event of events ?? []) {
     if (event?.eventType !== JOURNAL_EVENT.AI_DECISION_CALL) continue;
     const at = Date.parse(event.timestamp);
     const cost = event?.metadata?.cost;
     if (!Number.isFinite(at) || cost?.spent !== true) continue;
+    // A replay may see a duplicated JSONL record after an interrupted append or
+    // operator repair. Spent decisions carry a stable service-generated ID, so
+    // count that economic event once rather than silently inflating a limit.
+    const decisionId = event?.metadata?.decision_id;
+    if (typeof decisionId === 'string' && decisionId !== '') {
+      if (seenDecisionIds.has(decisionId)) continue;
+      seenDecisionIds.add(decisionId);
+    }
     attempts.push({ at, cost: finite(cost.input) + finite(cost.output) });
   }
   return Object.freeze({
