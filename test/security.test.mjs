@@ -579,6 +579,9 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/ai/trader-context.mjs',
     'src/ai/trader-decision-service.mjs',
     'src/ai/trader-prompt.mjs',
+    // PAPER-only deterministic orchestrator. It is intentionally the one AI
+    // module allowed to reach the session/Risk-Engine admission seam.
+    'src/ai/trading-engine.mjs',
     'src/config/ai-model-registry.mjs',
 
     'src/ai/prompts.mjs',
