@@ -264,26 +264,33 @@ Decisions taken where this document left room, and why:
     `AI_DECISION_REJECTED`; only a contract-valid, context-bound answer writes
     `AI_DECISION_ACCEPTED`.
 
-Open items B2 must pick up (deliberately NOT done here):
+## 12. Stage B2 record (PAPER-only)
 
-- **No scheduler/loop**: nothing calls `decide()` or `evaluateTradePlan()` yet,
-  and no running process constructs the decision service — B2's composition is
-  expected to build it through `createTraderDecisionServiceFromConfig` so the
-  configured budget and context cap are the ones in force.
-- **No execution wiring**: an accepted decision is not applied to the PAPER
-  session. `src/ai/paper-decision-sink.mjs` still speaks the old
-  `AIAnalysis` shape; B2 must map `ENTER_*`/`UPDATE_*`/`PARTIAL_CLOSE`/`CLOSE`
-  onto the session's admission path (or replace the sink) and prove the Risk
-  Engine still gates every entry.
-- **Plan state is not persisted**: `evaluateTradePlan` returns `next_state` and
-  `fired_keys`, but nothing stores them. Durable plan state + flushed trigger
-  keys are required for restart recovery (a replayed journal must not re-emit
-  protective actions or re-trigger decisions already taken).
-- **The call budget is per-process**: the Trader-layer window and the transport's
-  window are in-memory, so a restart forgets both — exactly like the existing
-  sink's admission accounting. A process restarted in a loop could therefore
-  exceed 6 calls/hour; durable budget state belongs with durable plan state
-  (B6/B7).
-- **`TRADE_PLAN_ACTION` / `TRADE_PLAN_REEVALUATE` are defined but unwritten**:
-  the events exist so B2 can journal them without another allowlist change.
+The deterministic engine is now `src/ai/trading-engine.mjs`. It replays plan
+state and entry identities from the append-only journal before cycles begin,
+persists trigger state before every non-idempotent protective action, routes
+entries exclusively through `PaperSession.submit()` (and therefore the Risk
+Engine), performs reduce-only partial closes, and keeps protection running when
+the provider is unavailable. A stale or incomplete ranked snapshot rejects the
+whole cycle before either protection actions or entries.
+
+The public TOP-N collector fetches M1–H4 candles without credentials. Its
+snapshot adapter normalizes optional public `fundingRate`, `openInterestValue`
+and turnover into the compact context; unavailable fields stay `null` rather
+than inventing values or crashing a cycle.
+
+`src/ai/engine-budget.mjs` folds `AI_DECISION_CALL` journal records at restart.
+Only `cost.spent: true` records consume hourly/daily call or daily cost limits;
+locally refused estimated records remain auditable but spend zero. The engine
+writes a local refusal record before calling a provider when its durable ceiling
+is exhausted.
+
+`scripts/paper_engine_loop.mjs` remains disabled by default. An operator may
+inject a JSON outcome sequence with `PAPER_ENGINE_SCRIPTED_TRADER_FILE` for an
+offline PAPER scenario; this is not a model transport and never reads model or
+exchange credentials. The injected seam is also used by tests to model outages.
+
+Remaining for Stage C/D: Demo execution capability and exchange-side protection,
+real provider composition guarded by its existing configuration, and the
+owner-triggered Auditor/skill lifecycle. No LIVE execution path is introduced.
 
