@@ -95,6 +95,19 @@ export function createBybitRestMarketDataAdapter(options = {}) {
   }
 
   /**
+   * Public ticker inventory. This intentionally uses no `symbol` query so the
+   * caller can rank the current liquid linear universe without a static list.
+   * Raw rows retain Bybit's turnover/open-interest fields for ranking/context;
+   * callers must still validate their own selection.
+   */
+  async function listTickers() {
+    const result = await client.request(BYBIT_REST_PATHS.tickers, { category });
+    const rows = Array.isArray(result.list) ? result.list : [];
+    if (rows.length === 0) throw new DataError(`No tickers returned for category ${category}`);
+    return Object.freeze(rows.map((row) => Object.freeze({ ...row })));
+  }
+
+  /**
    * @param {string} symbol
    * @returns {Promise<Readonly<import('../../domain/market-tick.mjs').MarketTick>>}
    */
@@ -172,6 +185,7 @@ export function createBybitRestMarketDataAdapter(options = {}) {
   return Object.freeze({
     kind: () => 'bybit-rest',
     getInstrumentInfo,
+    listTickers,
     getTicker,
     getOrderbook,
     getCandles,
