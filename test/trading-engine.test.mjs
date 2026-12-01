@@ -56,6 +56,23 @@ test('ENGINE: stale snapshots refuse both entry scans and actions', async () => 
   assert.equal(calls.length, 0);
 });
 
+test('ENGINE: a stale member of a multi-symbol universe refuses the entire cycle', async () => {
+  const { session, calls } = dependencies();
+  let decisions = 0;
+  const engine = createTradingEngine({
+    session,
+    marketData: { getSnapshots: async () => [snapshot(), { ...snapshot(), symbol: 'ETHUSDT', timestamp: new Date(NOW - 60_000).toISOString() }] },
+    trader: { decide: async () => { decisions += 1; return { ok: true }; } },
+    now: () => NOW,
+    maxSnapshotAgeMs: 1_000,
+    minSnapshots: 2,
+  });
+  const result = await engine.cycle();
+  assert.equal(result.status, 'STALE_SNAPSHOT');
+  assert.equal(decisions, 0);
+  assert.equal(calls.length, 0);
+});
+
 test('ENGINE: restart replay keeps prior entry identity and never admits it twice', () => {
   const decision = { symbol: 'BTCUSDT', hypothesis: 'breakout', decision_id: 'dec_1' };
   const key = entryDedupeKey(decision);

@@ -73,7 +73,7 @@ export function replayTradingEngine(events) {
  * @param {{
  *  session: object, marketData: { getSnapshots: () => Promise<object[]> }, trader: { decide: Function },
  *  journal?: { record: Function }, fees?: object, now?: () => number,
- *  maxSnapshotAgeMs?: number, contextMaxSymbols?: number, logger?: object,
+ *  maxSnapshotAgeMs?: number, minSnapshots?: number, contextMaxSymbols?: number, logger?: object,
  *  sleep?: (ms: number) => Promise<void>, random?: () => number
  * }} options
  */
@@ -84,6 +84,10 @@ export function createTradingEngine(options) {
   const journal = options.journal ?? session.journal ?? null;
   const logger = options.logger ?? { warn() {}, info() {}, error() {} };
   const maxSnapshotAgeMs = options.maxSnapshotAgeMs ?? 30_000;
+  const minSnapshots = options.minSnapshots ?? 1;
+  if (!Number.isSafeInteger(maxSnapshotAgeMs) || maxSnapshotAgeMs <= 0 || !Number.isSafeInteger(minSnapshots) || minSnapshots <= 0) {
+    throw new ConfigError('trading engine snapshot limits must be positive integers');
+  }
   const plans = new Map();
   const entryKeys = new Set();
   let recovering = false;
@@ -192,12 +196,15 @@ export function createTradingEngine(options) {
   async function cycle() {
     if (recovering) return { status: 'RECOVERING' };
     const snapshots = await options.marketData.getSnapshots();
+    if (!Array.isArray(snapshots) || snapshots.length < minSnapshots) return { status: 'INCOMPLETE_SNAPSHOT' };
     const current = now();
     const usable = snapshots.filter((snapshot) => {
       const at = Date.parse(snapshot.timestamp);
       return Number.isFinite(at) && current - at <= maxSnapshotAgeMs;
     });
-    if (usable.length === 0) return { status: 'STALE_SNAPSHOT' };
+    // A ranked multi-symbol universe is atomic: trading on a surviving subset
+    // would let an incomplete market cycle change the selection/context.
+    if (usable.length !== snapshots.length || usable.length < minSnapshots) return { status: 'STALE_SNAPSHOT' };
     for (const snapshot of usable) await session.onMarketUpdate(snapshot);
     const positions = await session.getOpenPositions();
     const events = [];
