@@ -573,7 +573,9 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     // context builder, the prompt assembler and the single provider seam. None
     // of them imports execution, session, risk or an exchange adapter — the
     // boundary checks below are what hold that.
+    'src/ai/engine-budget.mjs',
     'src/ai/indicators.mjs',
+    'src/ai/scripted-trader.mjs',
     'src/ai/trade-plan.mjs',
     'src/ai/trader-contract.mjs',
     'src/ai/trader-context.mjs',
