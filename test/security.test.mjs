@@ -568,6 +568,17 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/ai/operation-profiles.mjs',
     'src/ai/model-resolver.mjs',
     'src/ai/paper-decision-sink.mjs',
+    // AI Trader (Stage B1, docs/ai-trader-v3/ARCHITECTURE.md §3, §5): the
+    // decision contract, the deterministic trade-plan evaluators, the compact
+    // context builder, the prompt assembler and the single provider seam. None
+    // of them imports execution, session, risk or an exchange adapter — the
+    // boundary checks below are what hold that.
+    'src/ai/indicators.mjs',
+    'src/ai/trade-plan.mjs',
+    'src/ai/trader-contract.mjs',
+    'src/ai/trader-context.mjs',
+    'src/ai/trader-decision-service.mjs',
+    'src/ai/trader-prompt.mjs',
     'src/config/ai-model-registry.mjs',
 
     'src/ai/prompts.mjs',

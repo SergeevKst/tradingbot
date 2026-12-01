@@ -79,6 +79,19 @@ export const JOURNAL_EVENT = Object.freeze({
   LIVE_SUBMIT_REFUSED: 'LIVE_SUBMIT_REFUSED',
   LIVE_EMERGENCY_ENGAGED: 'LIVE_EMERGENCY_ENGAGED',
   LIVE_EMERGENCY_RELEASED: 'LIVE_EMERGENCY_RELEASED',
+  // AI Trader (ARCHITECTURE.md §3, §5). An AI decision is an input to the
+  // engine, so the history must show what was asked, what came back, what was
+  // accepted and what was refused — including the cost of a call that produced
+  // nothing usable. `AI_DECISION_CALL` carries the per-decision telemetry
+  // (provider, model, wall time, tokens, snapshot size, schema version).
+  AI_DECISION_CALL: 'AI_DECISION_CALL',
+  AI_DECISION_ACCEPTED: 'AI_DECISION_ACCEPTED',
+  AI_DECISION_REJECTED: 'AI_DECISION_REJECTED',
+  // Deterministic trade-plan execution (ARCHITECTURE.md §2): a protective move,
+  // a trailing update, a partial close or a time stop taken without any AI call
+  // in the path. `TRADE_PLAN_REEVALUATE` records why a fresh decision is needed.
+  TRADE_PLAN_ACTION: 'TRADE_PLAN_ACTION',
+  TRADE_PLAN_REEVALUATE: 'TRADE_PLAN_REEVALUATE',
 });
 
 /** @type {readonly string[]} */

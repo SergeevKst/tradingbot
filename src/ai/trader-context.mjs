@@ -1,0 +1,392 @@
+/**
+ * Compact trader context builder (Stage B1.2, ARCHITECTURE.md §5).
+ *
+ * The Trader is a stateless call with a hard byte budget. This module turns the
+ * market data the bot already has into the *only* thing the model sees:
+ *
+ *   MarketSnapshot[] (+ optional funding / OI / turnover)
+ *        → per-symbol, per-timeframe numeric summary
+ *        → ranked, bounded, id-stamped JSON context
+ *
+ * WHY A SUMMARY AND NOT CANDLES: ARCHITECTURE.md §5 requires "a pre-digested
+ * numeric snapshot, not raw dumps". Four timeframes × 200 candles × 10 symbols
+ * is >100 KB of numbers the model cannot use better than an ATR does. Indicators
+ * are computed here, deterministically, and the raw candles never leave the
+ * process.
+ *
+ * SAFETY PROPERTIES (asserted by tests):
+ *   - DETERMINISTIC: the same inputs and the same clock produce the same
+ *     `snapshot_id`. The id is a hash of the *content* plus the timestamp, so a
+ *     decision can be bound to exactly the context it answered and a mismatched
+ *     or stale binding is detectable;
+ *   - BOUNDED, AND NEVER SILENTLY SO: the context is reduced in a fixed,
+ *     deterministic ladder (extra fields → extra timeframes → instrument limits
+ *     → symbol count) until it fits the byte cap. Every reduction is recorded in
+ *     the payload (`truncated`, `omitted_symbols`, `omitted_timeframes`), and if
+ *     even the minimal context cannot fit, the builder THROWS rather than
+ *     returning something over budget;
+ *   - NO SECRETS AND NO DATA PATHS OF ITS OWN: this module reads only a
+ *     normalized snapshot; it does not touch the exchange, the filesystem or the
+ *     ambient environment, and the payload is built from an explicit whitelist;
+ *   - frozen output, so a caller cannot widen what the model will see.
+ *
+ * @module ai/trader-context
+ */
+import { ConfigError } from '../config/config-error.mjs';
+import { canonicalizeJson, sha256Hex } from '../config/jcs.mjs';
+import { summarizeCandles } from './indicators.mjs';
+
+/** Version of the context payload shape. */
+export const TRADER_CONTEXT_SCHEMA_VERSION = '1';
+
+/** Default hard cap on the serialized context, in bytes (16 KB). */
+export const DEFAULT_TRADER_CONTEXT_BYTES = 16 * 1024;
+
+/** Default number of ranked symbols in the context (ARCHITECTURE.md §2: TOP-10). */
+export const DEFAULT_TRADER_CONTEXT_SYMBOLS = 10;
+
+/** Timeframes, in ascending order, that may appear in the context. */
+export const TRADER_CONTEXT_TIMEFRAMES = Object.freeze(['1', '5', '15', '60', '240']);
+
+/**
+ * The deterministic reduction ladder. Each step removes information the model
+ * benefits from least first. Order is fixed, so "what got dropped" is a function
+ * of the input size and nothing else.
+ *
+ * @type {readonly {timeframes: string, extras: boolean, limits: boolean, volume: boolean, ema: boolean, trend: boolean}[]}
+ */
+const REDUCTION_LADDER = Object.freeze([
+  { timeframes: 'all', extras: true, limits: true, volume: true, ema: true, trend: true },
+  { timeframes: 'all', extras: true, limits: true, volume: false, ema: true, trend: true },
+  { timeframes: 'all', extras: true, limits: false, volume: false, ema: true, trend: true },
+  { timeframes: 'core', extras: true, limits: false, volume: false, ema: true, trend: true },
+  { timeframes: 'core', extras: false, limits: false, volume: false, ema: true, trend: true },
+  { timeframes: 'core', extras: false, limits: false, volume: false, ema: false, trend: true },
+  { timeframes: 'primary', extras: false, limits: false, volume: false, ema: false, trend: true },
+  { timeframes: 'primary', extras: false, limits: false, volume: false, ema: false, trend: false },
+]);
+
+/**
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function finiteOrNull(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * @param {unknown} value
+ * @param {number} [digits]
+ * @returns {number | null}
+ */
+function rounded(value, digits = 6) {
+  const number = finiteOrNull(value);
+  if (number === null) return null;
+  const factor = 10 ** digits;
+  const result = Math.round(number * factor) / factor;
+  return Object.is(result, -0) ? 0 : result;
+}
+
+/**
+ * Byte length of the serialized payload — the number the cap is measured in.
+ *
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function payloadBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8');
+}
+
+/**
+ * Read the candle series for each timeframe out of one snapshot.
+ *
+ * Two shapes are accepted, both from existing data paths:
+ *   - `{ candlesByTimeframe: { '1': Candle[], ... } }` — multi-timeframe input;
+ *   - `{ candles: Candle[], candleTimeframe: '15' }` — the `MarketSnapshot`
+ *     produced by `src/market/market-snapshot.mjs`.
+ *
+ * @param {Record<string, unknown>} snapshot
+ * @returns {Map<string, readonly object[]>}
+ */
+export function candleSeriesByTimeframe(snapshot) {
+  /** @type {Map<string, readonly object[]>} */
+  const series = new Map();
+  const multi = snapshot?.candlesByTimeframe;
+  if (multi !== null && typeof multi === 'object' && !Array.isArray(multi)) {
+    for (const [timeframe, candles] of Object.entries(multi)) {
+      if (!TRADER_CONTEXT_TIMEFRAMES.includes(String(timeframe))) continue;
+      if (!Array.isArray(candles) || candles.length === 0) continue;
+      series.set(String(timeframe), candles);
+    }
+  }
+  if (series.size === 0 && Array.isArray(snapshot?.candles) && snapshot.candles.length > 0) {
+    const timeframe = typeof snapshot?.candleTimeframe === 'string' ? snapshot.candleTimeframe : null;
+    if (timeframe !== null && TRADER_CONTEXT_TIMEFRAMES.includes(timeframe)) {
+      series.set(timeframe, snapshot.candles);
+    }
+  }
+  return series;
+}
+
+/**
+ * Rank symbols by traded value, so the model sees the most liquid instruments.
+ *
+ * Falls back to the caller's order when no ranking input exists, and always
+ * breaks ties by symbol so the ranking is stable.
+ *
+ * @param {{ symbol: string, snapshot: Record<string, unknown> }[]} entries
+ * @returns {typeof entries}
+ */
+export function rankSymbols(entries) {
+  const scored = entries.map((entry, index) => {
+    const snapshot = entry.snapshot;
+    const turnover = finiteOrNull(snapshot?.turnover24hUsd ?? snapshot?.turnover24h);
+    let score;
+    if (turnover !== null) {
+      score = turnover;
+    } else {
+      const volume = finiteOrNull(snapshot?.volume);
+      const price = finiteOrNull(snapshot?.lastPrice ?? snapshot?.markPrice);
+      score = volume !== null && price !== null ? volume * price : null;
+    }
+    return { entry, index, score };
+  });
+  scored.sort((left, right) => {
+    if (left.score !== null && right.score !== null && left.score !== right.score) return right.score - left.score;
+    if (left.score !== null && right.score === null) return -1;
+    if (left.score === null && right.score !== null) return 1;
+    if (left.index !== right.index) return left.index - right.index;
+    return left.entry.symbol.localeCompare(right.entry.symbol);
+  });
+  return scored.map((item) => item.entry);
+}
+
+/**
+ * @param {Record<string, unknown>} snapshot
+ * @returns {Readonly<object> | null}
+ */
+function instrumentLimits(snapshot) {
+  const instrument = snapshot?.instrument;
+  if (instrument === null || typeof instrument !== 'object') return null;
+  const limits = {
+    tick_size: rounded(instrument.tickSize, 12),
+    qty_step: rounded(instrument.qtyStep, 12),
+    min_order_qty: rounded(instrument.minOrderQty, 12),
+    max_leverage: rounded(instrument.maxLeverage, 2),
+  };
+  if (limits.tick_size === null && limits.qty_step === null && limits.min_order_qty === null && limits.max_leverage === null) {
+    return null;
+  }
+  const minNotional = rounded(instrument.minNotionalUsd, 4);
+  return Object.freeze(minNotional === null ? limits : { ...limits, min_notional_usd: minNotional });
+}
+
+/**
+ * Build one symbol block for one ladder step.
+ *
+ * @param {{ symbol: string, snapshot: Record<string, unknown> }} entry
+ * @param {readonly object[]} timeframes ordered timeframe list to attempt
+ * @param {typeof REDUCTION_LADDER[number]} step
+ * @returns {{ block: Record<string, unknown>, usedTimeframes: string[] }}
+ */
+function buildSymbolBlock(entry, timeframes, step) {
+  const { symbol, snapshot } = entry;
+  const series = candleSeriesByTimeframe(snapshot);
+
+  /** @type {string[]} */
+  const available = TRADER_CONTEXT_TIMEFRAMES.filter((timeframe) => series.has(timeframe));
+  /** @type {string[]} */
+  let selected;
+  if (step.timeframes === 'all') selected = available;
+  else if (step.timeframes === 'core') selected = available.filter((timeframe) => timeframe === '60' || timeframe === '240');
+  else {
+    const preferred = available.includes('60') ? '60' : available.includes('15') ? '15' : available[0];
+    selected = preferred === undefined ? [] : [preferred];
+  }
+  // `timeframes` is the caller's requested order; intersect without re-sorting.
+  const ordered = timeframes.filter((timeframe) => selected.includes(timeframe));
+
+  /** @type {Record<string, object>} */
+  const stats = {};
+  for (const timeframe of ordered) {
+    const summary = summarizeCandles(series.get(timeframe));
+    /** @type {Record<string, unknown>} */
+    const compact = {
+      close: summary.close,
+      change_pct: summary.change_pct,
+      atr_pct: summary.atr_pct,
+      rsi_14: summary.rsi_14,
+      range_pct: summary.range_pct,
+    };
+    if (step.ema) {
+      compact.ema_fast = summary.ema_fast;
+      compact.ema_slow = summary.ema_slow;
+      compact.ema_trend_pct = summary.ema_trend_pct;
+    }
+    if (step.trend) compact.trend = summary.trend;
+    if (step.volume) compact.volume_quote = summary.volume_quote;
+    compact.bars = summary.bars;
+    stats[timeframe] = compact;
+  }
+
+  const price = rounded(snapshot?.lastPrice ?? snapshot?.markPrice, 10);
+  const bid = rounded(snapshot?.bid, 10);
+  const ask = rounded(snapshot?.ask, 10);
+  const spreadBps =
+    bid !== null && ask !== null && bid > 0 ? rounded(((ask - bid) / bid) * 10000, 2) : null;
+
+  /** @type {Record<string, unknown>} */
+  const block = { symbol, price, bid, ask, spread_bps: spreadBps };
+
+  if (step.extras) {
+    block.funding_rate = rounded(snapshot?.fundingRate, 8);
+    block.open_interest_usd = rounded(snapshot?.openInterestUsd, 2);
+  }
+  if (step.limits) {
+    const limits = instrumentLimits(snapshot);
+    if (limits !== null) block.limits = limits;
+  }
+  block.timeframes = stats;
+
+  return { block, usedTimeframes: ordered };
+}
+
+/**
+ * @typedef {object} TraderContextInput
+ * @property {readonly object[]} snapshots normalized `MarketSnapshot`s, optionally widened with
+ *   `candlesByTimeframe`, `fundingRate`, `openInterestUsd`, `turnover24hUsd`
+ * @property {number} [maxBytes] hard cap on the serialized payload (default 16 KB)
+ * @property {number} [maxSymbols] ranked symbol count (default 10)
+ * @property {readonly string[]} [timeframes] preferred timeframe order
+ * @property {() => number} [now] injectable clock (epoch ms)
+ */
+
+/**
+ * Build the bounded, id-stamped trader context.
+ *
+ * @param {TraderContextInput} input
+ * @returns {Readonly<object>} the context payload, guaranteed <= maxBytes
+ * @throws {ConfigError} on a malformed input or when even the minimal context exceeds the cap
+ */
+export function buildTraderContext(input) {
+  if (input === null || typeof input !== 'object') {
+    throw new ConfigError('buildTraderContext requires an options object');
+  }
+  const snapshots = input.snapshots;
+  if (!Array.isArray(snapshots) || snapshots.length === 0) {
+    throw new ConfigError('buildTraderContext requires at least one market snapshot', { field: 'snapshots' });
+  }
+  const maxBytes = input.maxBytes ?? DEFAULT_TRADER_CONTEXT_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 512) {
+    throw new ConfigError('buildTraderContext maxBytes must be an integer >= 512', { field: 'maxBytes', value: maxBytes });
+  }
+  const maxSymbols = input.maxSymbols ?? DEFAULT_TRADER_CONTEXT_SYMBOLS;
+  if (!Number.isSafeInteger(maxSymbols) || maxSymbols < 1) {
+    throw new ConfigError('buildTraderContext maxSymbols must be a positive integer', {
+      field: 'maxSymbols',
+      value: maxSymbols,
+    });
+  }
+  const requestedTimeframes = Array.isArray(input.timeframes) && input.timeframes.length > 0
+    ? Object.freeze(
+        TRADER_CONTEXT_TIMEFRAMES.filter((timeframe) => input.timeframes.includes(timeframe)),
+      )
+    : TRADER_CONTEXT_TIMEFRAMES;
+  if (requestedTimeframes.length === 0) {
+    throw new ConfigError(`buildTraderContext timeframes must be a subset of ${TRADER_CONTEXT_TIMEFRAMES.join(', ')}`, {
+      field: 'timeframes',
+    });
+  }
+  const clock = typeof input.now === 'function' ? input.now : () => Date.now();
+
+  /** @type {{ symbol: string, snapshot: Record<string, unknown> }[]} */
+  const entries = [];
+  const seen = new Set();
+  for (const snapshot of snapshots) {
+    if (snapshot === null || typeof snapshot !== 'object') {
+      throw new ConfigError('buildTraderContext snapshots must be objects', { field: 'snapshots' });
+    }
+    const raw = /** @type {Record<string, unknown>} */ (snapshot);
+    const symbol = typeof raw.symbol === 'string' ? raw.symbol.trim().toUpperCase() : '';
+    if (symbol === '') {
+      throw new ConfigError('buildTraderContext snapshots must carry a symbol', { field: 'symbol' });
+    }
+    if (seen.has(symbol)) continue;
+    seen.add(symbol);
+    entries.push({ symbol, snapshot: raw });
+  }
+
+  const ranked = rankSymbols(entries);
+  const wanted = ranked.slice(0, maxSymbols);
+  const orderedTimeframes = requestedTimeframes;
+
+  const nowMs = Number(clock());
+  if (!Number.isFinite(nowMs)) {
+    throw new ConfigError('buildTraderContext clock must return a finite epoch timestamp', { field: 'now' });
+  }
+
+  // The id and the timestamp are part of what is sent, so their byte width must
+  // be accounted for when the cap is checked — otherwise a context could fit
+  // before they are attached and exceed the cap afterwards. Both have a FIXED
+  // final width, so the placeholder payload measures exactly the real thing.
+  const SNAPSHOT_ID_PLACEHOLDER = `snap_${'0'.repeat(16)}_${'0'.repeat(13)}`;
+  const generatedAt = new Date(nowMs).toISOString();
+
+  for (const step of REDUCTION_LADDER) {
+    /** @type {string[]} */
+    const omittedTimeframes = [];
+    const blocks = wanted.map((entry) => {
+      const { block, usedTimeframes } = buildSymbolBlock(entry, orderedTimeframes, step);
+      // Report only timeframes that actually EXISTED for some symbol and were
+      // dropped: claiming to have omitted data that was never there would
+      // misreport what the model saw.
+      const available = new Set([...candleSeriesByTimeframe(entry.snapshot).keys()]);
+      for (const timeframe of available) {
+        if (!usedTimeframes.includes(timeframe) && !omittedTimeframes.includes(timeframe)) omittedTimeframes.push(timeframe);
+      }
+      return block;
+    });
+
+    // Symbol reduction is the last lever: drop from the tail of the ranking so
+    // the most liquid instrument is always present.
+    for (let symbolCount = blocks.length; symbolCount >= 1; symbolCount -= 1) {
+      /** Content is what the id is a hash OF; the id itself is not hashed. */
+      const content = {
+        schema_version: TRADER_CONTEXT_SCHEMA_VERSION,
+        // `truncated` means "information was removed to fit the cap", not
+        // "the universe is bigger than the ranked window" — that is what
+        // `universe_size` is for.
+        truncated: symbolCount < wanted.length || omittedTimeframes.length > 0,
+        universe_size: ranked.length,
+        omitted_symbols: wanted.length - symbolCount,
+        omitted_timeframes: omittedTimeframes,
+        symbols: blocks.slice(0, symbolCount),
+      };
+      const measured = {
+        snapshot_id: SNAPSHOT_ID_PLACEHOLDER,
+        generated_at: generatedAt,
+        ...content,
+      };
+      if (payloadBytes(measured) > maxBytes) continue;
+      const hash = sha256Hex(canonicalizeJson(content));
+      return Object.freeze({
+        ...content,
+        snapshot_id: `snap_${hash.slice(0, 16)}_${Math.trunc(nowMs)}`,
+        generated_at: generatedAt,
+      });
+    }
+  }
+
+  // Nothing left to drop. Fail closed and loud: a context that exceeds the cap
+  // must never be sent, and must never be silently shortened in a way that
+  // hides the omission.
+  throw new ConfigError(
+    `trader context cannot fit ${maxBytes} bytes even after reduction to one symbol and one timeframe`,
+    { field: 'maxBytes', value: maxBytes },
+  );
+}

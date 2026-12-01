@@ -177,3 +177,56 @@ export function loadCodexProviderConfig(env = process.env) {
     childEnv: Object.freeze(buildCodexChildEnv(env)),
   });
 }
+
+/**
+ * Trader-layer budget defaults (Stage B1). Deliberately small: the Trader is a
+ * per-lifecycle decision maker, not a chat loop.
+ */
+export const TRADER_PROVIDER_DEFAULTS = Object.freeze({
+  enabled: false,
+  model: CODEX_ROUTINE_MODEL,
+  contextMaxBytes: 16 * 1024,
+  maxCallsPerHour: 6,
+  timeoutMs: 90000,
+});
+
+/**
+ * Load the Trader provider configuration.
+ *
+ * Same posture as `loadCodexProviderConfig`, and for the same reason: this is
+ * the only place that reads the environment for the Trader, the model must come
+ * from the reviewed catalog, and the feature is OFF unless an operator enables
+ * it. A deployment that ships without these variables makes no AI calls at all.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {Readonly<{ enabled: boolean, model: string, contextMaxBytes: number, maxCallsPerHour: number, timeoutMs: number }>}
+ */
+export function loadTraderProviderConfig(env = process.env) {
+  const enabled = parseBoolean(env?.AI_TRADER_ENABLED, { field: 'AI_TRADER_ENABLED', fallback: false });
+  const model = isAbsent(env?.AI_TRADER_MODEL) ? TRADER_PROVIDER_DEFAULTS.model : String(env.AI_TRADER_MODEL).trim();
+  if (!CODEX_KNOWN_MODELS.includes(model)) {
+    throw new ConfigError(`AI_TRADER_MODEL must be one of the reviewed models (${CODEX_KNOWN_MODELS.join(', ')})`, {
+      field: 'AI_TRADER_MODEL',
+      value: env?.AI_TRADER_MODEL,
+    });
+  }
+  const contextMaxBytes = parseNumber(env?.AI_TRADER_CONTEXT_MAX_BYTES, {
+    field: 'AI_TRADER_CONTEXT_MAX_BYTES',
+    fallback: TRADER_PROVIDER_DEFAULTS.contextMaxBytes,
+    exclusiveMin: 0,
+    integer: true,
+  });
+  const maxCallsPerHour = parseNumber(env?.AI_TRADER_MAX_CALLS_PER_HOUR, {
+    field: 'AI_TRADER_MAX_CALLS_PER_HOUR',
+    fallback: TRADER_PROVIDER_DEFAULTS.maxCallsPerHour,
+    exclusiveMin: 0,
+    integer: true,
+  });
+  const timeoutMs = parseNumber(env?.AI_TRADER_TIMEOUT_MS, {
+    field: 'AI_TRADER_TIMEOUT_MS',
+    fallback: TRADER_PROVIDER_DEFAULTS.timeoutMs,
+    exclusiveMin: 0,
+    integer: true,
+  });
+  return Object.freeze({ enabled, model, contextMaxBytes, maxCallsPerHour, timeoutMs });
+}

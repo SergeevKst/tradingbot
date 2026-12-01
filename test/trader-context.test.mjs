@@ -1,0 +1,252 @@
+/**
+ * Compact context builder — Stage B1.2.
+ *
+ * The contract is: deterministic id, hard byte cap that is never exceeded and
+ * never silently exceeded, a summary instead of raw candles, and a real snapshot
+ * from the existing market-data path rather than a bespoke test shape.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  DEFAULT_TRADER_CONTEXT_BYTES,
+  TRADER_CONTEXT_SCHEMA_VERSION,
+  buildTraderContext,
+  candleSeriesByTimeframe,
+  payloadBytes,
+  rankSymbols,
+} from '../src/ai/trader-context.mjs';
+import { ConfigError } from '../src/config/config-error.mjs';
+import { createMarketSnapshot } from '../src/market/market-snapshot.mjs';
+import { multiTimeframeSnapshot, snapshotFor, topUniverse } from './fixtures/trader-context-snapshot.mjs';
+import { normalizeBybitKlines } from '../src/normalizers/bybit-kline.mjs';
+import { computeAtr, computeEma, computeRsi, summarizeCandles } from '../src/ai/indicators.mjs';
+
+const NOW = 1_767_225_600_000;
+
+test('TRADER CONTEXT: a real snapshot fixture produces a usable context', () => {
+  const context = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
+
+  assert.equal(context.schema_version, TRADER_CONTEXT_SCHEMA_VERSION);
+  assert.equal(context.symbols.length, 10, 'TOP-10 by default');
+  assert.equal(context.truncated, false);
+  assert.match(context.snapshot_id, /^snap_[a-f0-9]{16}_\d{13}$/);
+  assert.equal(context.generated_at, new Date(NOW).toISOString());
+
+  const btc = context.symbols.find((symbol) => symbol.symbol === 'BTCUSDT');
+  assert.ok(btc !== undefined);
+  assert.equal(btc.price, 87054.64);
+  assert.ok(btc.bid < btc.price && btc.ask > btc.price);
+  assert.ok(btc.spread_bps > 0);
+  assert.equal(btc.funding_rate, 0.00012);
+  assert.equal(btc.open_interest_usd, 1200000000);
+  // Instrument precision travels with the symbol: the engine needs it to round
+  // prices and sizes later, and the model needs it to not propose impossible ones.
+  assert.equal(btc.limits.tick_size, 0.1);
+  assert.equal(btc.limits.qty_step, 0.001);
+  assert.equal(btc.limits.max_leverage, 100);
+
+  // Every requested timeframe that the data carried is present, and the
+  // per-timeframe numbers genuinely differ.
+  assert.deepEqual(Object.keys(btc.timeframes), ['5', '15', '60', '240']);
+  assert.notEqual(btc.timeframes['5'].atr_pct, btc.timeframes['240'].atr_pct);
+  for (const stats of Object.values(btc.timeframes)) {
+    assert.ok(Number.isFinite(stats.close));
+    assert.ok(Number.isFinite(stats.atr_pct));
+    assert.ok(Number.isFinite(stats.rsi_14));
+    assert.ok(typeof stats.trend === 'string');
+  }
+});
+
+test('TRADER CONTEXT: the payload carries summaries, never raw candles', () => {
+  const context = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
+  const serialized = JSON.stringify(context);
+  assert.equal(serialized.includes('"candles"'), false);
+  assert.equal(serialized.includes('"candlesByTimeframe"'), false);
+  assert.equal(serialized.includes('"startTime"'), false);
+  // A summary is a handful of numbers per timeframe, so the bar count is the
+  // only thing that hints at how much data was digested.
+  assert.equal(context.symbols[0].timeframes['15'].bars >= 100, true);
+});
+
+test('TRADER CONTEXT: the snapshot id is deterministic and content-addressed', () => {
+  const first = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
+  const second = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
+  assert.equal(first.snapshot_id, second.snapshot_id, 'same inputs and clock must give the same id');
+
+  const later = buildTraderContext({ snapshots: topUniverse(), now: () => NOW + 60000 });
+  assert.notEqual(later.snapshot_id, first.snapshot_id, 'the timestamp is part of the id');
+
+  const changed = buildTraderContext({
+    snapshots: topUniverse().map((snapshot) =>
+      snapshot.symbol === 'BTCUSDT'
+        ? multiTimeframeSnapshot({ symbol: 'BTCUSDT', price: 86100, turnover24hUsd: 9_000_000_000, fundingRate: 0.00012 })
+        : snapshot,
+    ),
+    now: () => NOW,
+  });
+  const hashOf = (id) => id.split('_')[1];
+  assert.notEqual(hashOf(changed.snapshot_id), hashOf(first.snapshot_id), 'a content change must change the hash');
+});
+
+test('TRADER CONTEXT: the byte cap is enforced and reported, never exceeded silently', () => {
+  const cap = 4096;
+  const context = buildTraderContext({ snapshots: topUniverse(), maxBytes: cap, now: () => NOW });
+
+  assert.ok(payloadBytes(context) <= cap, `context is ${payloadBytes(context)} bytes, cap ${cap}`);
+  assert.equal(context.truncated, true, 'a reduced context must say so');
+  assert.ok(context.omitted_symbols > 0, 'symbols were dropped and the count is reported');
+  assert.ok(context.symbols.length >= 1);
+  // The most liquid instrument survives every reduction.
+  assert.equal(context.symbols[0].symbol, 'BTCUSDT');
+});
+
+test('TRADER CONTEXT: reduction is deterministic for the same cap', () => {
+  const a = buildTraderContext({ snapshots: topUniverse(), maxBytes: 4096, now: () => NOW });
+  const b = buildTraderContext({ snapshots: topUniverse(), maxBytes: 4096, now: () => NOW });
+  assert.deepEqual(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)));
+});
+
+test('TRADER CONTEXT: the default cap is 16 KB and is respected by the fixture', () => {
+  const context = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
+  assert.ok(payloadBytes(context) <= DEFAULT_TRADER_CONTEXT_BYTES);
+});
+
+test('TRADER CONTEXT: an impossible cap fails closed instead of sending an oversized payload', () => {
+  // A hostile/absurd symbol name makes even the minimal payload exceed the cap.
+  const absurd = createMarketSnapshot({
+    symbol: 'X'.repeat(4000),
+    lastPrice: 1,
+    bid: 0.99,
+    ask: 1.01,
+    candleTimeframe: '60',
+    candles: [{ startTime: 1, open: 1, high: 1.1, low: 0.9, close: 1, volume: 1, turnover: 1 }],
+  });
+  assert.throws(
+    () => buildTraderContext({ snapshots: [absurd], maxBytes: 1024, now: () => NOW }),
+    (error) => error instanceof ConfigError && /cannot fit 1024 bytes/.test(error.message),
+  );
+});
+
+test('TRADER CONTEXT: symbols are ranked by traded value, and maxSymbols is honoured', () => {
+  const context = buildTraderContext({ snapshots: topUniverse(), maxSymbols: 3, now: () => NOW });
+  assert.deepEqual(
+    context.symbols.map((symbol) => symbol.symbol),
+    ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
+  );
+  // The ranked window is a budget choice, not cap truncation: the universe size
+  // is reported, and `truncated` stays false because nothing was removed to fit.
+  assert.equal(context.universe_size, 12);
+  assert.equal(context.omitted_symbols, 0);
+  assert.equal(context.truncated, false);
+
+  const ranked = rankSymbols([
+    { symbol: 'A', snapshot: { turnover24hUsd: 10 } },
+    { symbol: 'B', snapshot: { turnover24hUsd: 100 } },
+    { symbol: 'C', snapshot: {} },
+  ]);
+  assert.deepEqual(ranked.map((entry) => entry.symbol), ['B', 'A', 'C']);
+});
+
+test('TRADER CONTEXT: duplicate symbols are collapsed, not double-counted', () => {
+  const snapshot = snapshotFor({ symbol: 'BTCUSDT', price: 86000 });
+  const context = buildTraderContext({ snapshots: [snapshot, snapshot], now: () => NOW });
+  assert.equal(context.symbols.length, 1);
+});
+
+test('TRADER CONTEXT: a single-timeframe snapshot works through the existing data path', () => {
+  const snapshots = [
+    snapshotFor({ symbol: 'BTCUSDT', price: 86000, timeframe: '15' }),
+    snapshotFor({ symbol: 'ETHUSDT', price: 3200, timeframe: '60' }),
+  ];
+  const context = buildTraderContext({ snapshots, now: () => NOW });
+  assert.equal(context.symbols.length, 2);
+  const btc = context.symbols.find((symbol) => symbol.symbol === 'BTCUSDT');
+  const eth = context.symbols.find((symbol) => symbol.symbol === 'ETHUSDT');
+  assert.deepEqual(Object.keys(btc.timeframes), ['15']);
+  assert.deepEqual(Object.keys(eth.timeframes), ['60']);
+  // No timeframe was omitted, because none was available and dropped.
+  assert.deepEqual(context.omitted_timeframes, []);
+});
+
+test('TRADER CONTEXT: a caller can restrict the timeframe set', () => {
+  const context = buildTraderContext({ snapshots: topUniverse(), timeframes: ['60'], now: () => NOW });
+  for (const symbol of context.symbols) {
+    assert.deepEqual(Object.keys(symbol.timeframes), ['60']);
+  }
+  assert.equal(context.truncated, true);
+  assert.ok(context.omitted_timeframes.includes('5'));
+});
+
+test('TRADER CONTEXT: malformed input is refused', () => {
+  assert.throws(() => buildTraderContext({ snapshots: [] }), /at least one market snapshot/);
+  assert.throws(() => buildTraderContext({ snapshots: [{ symbol: '' }] }), /must carry a symbol/);
+  assert.throws(() => buildTraderContext({ snapshots: [null] }), /snapshots must be objects/);
+  assert.throws(() => buildTraderContext({ snapshots: topUniverse(), maxBytes: 10 }), /maxBytes must be an integer/);
+  assert.throws(() => buildTraderContext({ snapshots: topUniverse(), maxSymbols: 0 }), /maxSymbols must be a positive integer/);
+  assert.throws(() => buildTraderContext({ snapshots: topUniverse(), timeframes: ['7'] }), /timeframes must be a subset/);
+});
+
+test('TRADER CONTEXT: candleSeriesByTimeframe reads both supported shapes', () => {
+  const multi = candleSeriesByTimeframe(multiTimeframeSnapshot({ symbol: 'BTCUSDT', price: 86000 }));
+  assert.deepEqual([...multi.keys()], ['5', '15', '60', '240']);
+
+  const single = candleSeriesByTimeframe(snapshotFor({ symbol: 'BTCUSDT', price: 86000, timeframe: '15' }));
+  assert.deepEqual([...single.keys()], ['15']);
+
+  const empty = candleSeriesByTimeframe({ symbol: 'BTCUSDT', candles: [], candleTimeframe: '15' });
+  assert.equal(empty.size, 0);
+});
+
+test('INDICATORS: insufficient history yields null, never a defaulted number', () => {
+  const empty = summarizeCandles([]);
+  assert.equal(empty.close, null);
+  assert.equal(empty.atr_pct, null);
+  assert.equal(empty.rsi_14, null);
+  assert.equal(empty.ema_fast, null);
+  assert.equal(empty.trend, null);
+  assert.equal(empty.bars, 0);
+
+  assert.equal(computeRsi([], 14), null);
+  assert.equal(computeAtr([], 14), null);
+  assert.equal(computeEma([], 5), null);
+  assert.equal(computeEma([1, 2, 3], 5), null);
+});
+
+test('INDICATORS: the summary is deterministic and bounded', () => {
+  const candles = normalizeBybitKlines(
+    [
+      ['1767225600000', '100', '101', '99', '100.5', '10', '1005'],
+      ['1767226500000', '100.5', '102', '100', '101.5', '12', '1218'],
+      ['1767227400000', '101.5', '103', '101', '102.5', '11', '1127'],
+      ['1767228300000', '102.5', '104', '102', '103.5', '9', '931'],
+    ],
+    { interval: '15' },
+  );
+  const first = summarizeCandles(candles, { emaFast: 2, emaSlow: 3, rsiPeriod: 2, atrPeriod: 2 });
+  const second = summarizeCandles(candles, { emaFast: 2, emaSlow: 3, rsiPeriod: 2, atrPeriod: 2 });
+  assert.deepEqual(first, second);
+  assert.equal(first.trend, 'UP');
+  assert.ok(first.atr > 0);
+  assert.ok(first.rsi_14 > 50 && first.rsi_14 <= 100);
+  assert.equal(first.bars, 4);
+  // Every number is rounded, so the payload stays small and byte-stable.
+  assert.equal(String(first.atr).length <= 12, true);
+});
+
+test('INDICATORS: RSI saturates at 0 and 100 for one-way series', () => {
+  /** @param {(index: number) => number} priceAt */
+  const series = (priceAt) =>
+    Array.from({ length: 20 }, (_, index) => ({
+      startTime: index,
+      open: priceAt(index),
+      high: priceAt(index) + 0.5,
+      low: priceAt(index) - 0.5,
+      close: priceAt(index),
+      volume: 1,
+      turnover: priceAt(index),
+    }));
+  assert.equal(computeRsi(series((index) => 100 + index), 14), 100);
+  assert.equal(computeRsi(series((index) => 100 - index), 14), 0);
+});
+
