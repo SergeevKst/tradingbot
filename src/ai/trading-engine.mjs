@@ -296,26 +296,30 @@ export function createTradingEngine(options) {
         logger.warn('position market data unavailable; skipping only that position', { symbol: position.symbol, error: error instanceof Error ? error.message : String(error) });
       }
     }
-    const events = [];
-    for (const position of positions) {
-      const snapshot = positionSnapshots.get(position.symbol);
-      if (!snapshot) continue;
-      try {
-        const positionEvents = await executePlan(position, snapshot);
-        events.push(...positionEvents);
-        if (positionEvents.some((event) => event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE)) {
-          const currentPosition = await session.getPosition?.(position.symbol);
-          if (currentPosition) await askTrader([snapshot], currentPosition, true);
+    async function protectPositions(candidates) {
+      const events = [];
+      for (const position of candidates) {
+        const snapshot = positionSnapshots.get(position.symbol);
+        if (!snapshot) continue;
+        try {
+          const positionEvents = await executePlan(position, snapshot);
+          events.push(...positionEvents);
+          if (positionEvents.some((event) => event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE)) {
+            const currentPosition = await session.getPosition?.(position.symbol);
+            if (currentPosition) await askTrader([snapshot], currentPosition, true);
+          }
+        } catch (error) {
+          logger.warn('position protection failed; continuing other positions', { symbol: position.symbol, error: error instanceof Error ? error.message : String(error) });
         }
-      } catch (error) {
-        logger.warn('position protection failed; continuing other positions', { symbol: position.symbol, error: error instanceof Error ? error.message : String(error) });
       }
+      return events;
     }
     // A ranked multi-symbol universe is atomic: trading on a surviving subset
     // would let an incomplete market cycle change the selection/context.
-    if (scanStatus) return { status: scanStatus, events, protectionOnly: true };
+    if (scanStatus) return { status: scanStatus, events: await protectPositions(positions), protectionOnly: true };
     const marketOutcomes = [];
     for (const snapshot of usable) marketOutcomes.push([snapshot, await session.onMarketUpdate(snapshot)]);
+    const events = await protectPositions(await session.getOpenPositions());
     // A stop or take-profit can close a position during the market update before
     // plan execution sees it. Notify the Trader in event-only update mode: it
     // records a fresh decision but cannot reopen exposure from a close event.
