@@ -1,7 +1,18 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
-import { createDemoSession } from '../src/session/demo-session-v2.mjs';
+import { createDemoSession, deriveDailyRealizedPnlFromJournal } from '../src/session/demo-session-v2.mjs';
+
+test('DEMO realized daily PnL is derived from current-day canonical journal fills', () => {
+  const now = Date.parse('2026-01-02T12:00:00.000Z');
+  const events = [
+    { eventType: 'POSITION_PARTIALLY_CLOSED', timestamp: '2026-01-02T01:00:00.000Z', pnl: 2.5 },
+    { eventType: 'STOP_LOSS_FILLED', timestamp: '2026-01-02T02:00:00.000Z', pnl: -99 },
+    { eventType: 'POSITION_CLOSED', timestamp: '2026-01-02T02:00:00.000Z', pnl: -1.25 },
+    { eventType: 'POSITION_CLOSED', timestamp: '2026-01-01T23:59:59.000Z', pnl: 8 },
+  ];
+  assert.equal(deriveDailyRealizedPnlFromJournal(events, now), 1.25);
+});
 
 test('DEMO engine journals an entry reservation before submit and releases it when the kill switch races', async () => {
   const events = [];

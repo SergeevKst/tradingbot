@@ -7,6 +7,18 @@ import { toRiskAccountView } from '../state/paper-account.mjs';
 import { assertExecutionAdapter } from '../execution/execution-adapter.mjs';
 import { readJson, writeJsonAtomic } from '../state/jsonl-file.mjs';
 
+const REALIZED_FILL_EVENTS = new Set(['POSITION_PARTIALLY_CLOSED', 'POSITION_CLOSED']);
+
+/** Derive the current UTC day's realized result from canonical exit fills. */
+export function deriveDailyRealizedPnlFromJournal(events, timestamp = Date.now()) {
+  const tradingDay = new Date(timestamp).toISOString().slice(0, 10);
+  return (events ?? []).reduce((total, event) => {
+    if (!REALIZED_FILL_EVENTS.has(event?.eventType) || typeof event?.timestamp !== 'string' || event.timestamp.slice(0, 10) !== tradingDay) return total;
+    const pnl = Number(event.pnl);
+    return Number.isFinite(pnl) ? total + pnl : total;
+  }, 0);
+}
+
 /** DEMO port parity: submit/reducePosition/account/position/kill-switch. */
 export async function createDemoSession(options) {
   if (!options?.adapter) throw new ConfigError('createDemoSession requires a DEMO ExecutionAdapter');
@@ -46,6 +58,10 @@ export async function createDemoSession(options) {
   }
   const view = (market) => ({ markPrice: market.markPrice, bestBid: market.bid, bestAsk: market.ask, instrument: market.instrument ? toRiskInstrumentView(market.instrument) : undefined });
   async function account() {
+    // The journal is the fill source of truth. Never infer realized PnL from
+    // the seeded Demo wallet or an open position's unrealized mark.
+    const { events } = await journal.read();
+    dailyRealizedPnlUsd = deriveDailyRealizedPnlFromJournal(events);
     const positions = await adapter.getOpenPositions();
     return { equityUsd: virtualEquityUsd, availableBalanceUsd: virtualEquityUsd, dailyRealizedPnlUsd, peakEquityUsd, tradesToday, tradedSymbolsToday: [], openPositions: positions, openOrders: [] };
   }
