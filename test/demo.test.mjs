@@ -21,8 +21,8 @@ test('DEMO client selects official host and maps protection API with mocked fetc
 });
 
 test('DEMO adapter attaches exchange-side SL/TP and rejects budget/live-like inputs', async () => {
-  const calls = []; const client = { demo: true, baseUrl: DEMO_REST_BASE_URL, placeOrder: async (body) => { calls.push(body); return { orderId: 'd-1' }; }, setTradingStop: async () => ({}) };
-  const accountProvider = async () => ({ positions: [] }); const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider });
+  const calls = []; let positions = []; const client = { demo: true, baseUrl: DEMO_REST_BASE_URL, placeOrder: async (body) => { calls.push(body); positions = [{ symbol: body.symbol, size: body.qty, side: body.side }]; return { orderId: 'd-1' }; }, setTradingStop: async () => ({}) };
+  const accountProvider = async () => ({ positions }); const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider });
   const proposal = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLossPrice: 90, takeProfitPrice: 120 }; const riskResult = { approved: true, estimatedQuantity: 2 };
   const result = await adapter.openPosition({ proposal, riskResult }); assert.equal(result.ok, true); assert.equal(calls[0].stopLoss, '90'); assert.equal(calls[0].takeProfit, '120'); assert.equal(calls[0].tpslMode, 'Full');
   const denied = await adapter.openPosition({ proposal: { ...proposal, entryPrice: 200 }, riskResult: { approved: true, estimatedQuantity: 2 } }); assert.equal(denied.ok, false); assert.equal(calls.length, 1);

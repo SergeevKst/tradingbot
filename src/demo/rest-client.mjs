@@ -30,6 +30,7 @@ export function createBybitDemoRestClient(options = {}) {
     cancelOrder: ({ symbol, orderId, orderLinkId }) => { if (!symbol || (!orderId && !orderLinkId)) throw new ConfigurationError('cancelOrder requires symbol and order id'); return request(DEMO_PATHS.orderCancel, { method: 'POST', body: { category, symbol, ...(orderId ? { orderId } : { orderLinkId }) } }); },
     cancelAllOrders: ({ symbol }) => request(DEMO_PATHS.orderCancelAll, { method: 'POST', body: { category, symbol } }),
     getPositions: (params = {}) => request(DEMO_PATHS.positionList, { params: { category, ...params } }),
+    getOpenOrders: (params = {}) => request(DEMO_PATHS.orderRealtime, { params: { category, ...params } }),
     getWalletBalance: (params = {}) => request(DEMO_PATHS.walletBalance, { params: { accountType: 'UNIFIED', ...params } }),
     getServerTime: () => request(DEMO_PATHS.serverTime),
     setTradingStop: (body) => request(DEMO_PATHS.tradingStop, { method: 'POST', body: { category, ...body } }),

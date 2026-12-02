@@ -18,10 +18,20 @@ export async function createDemoSession(options) {
   if (!journal || typeof journal.record !== 'function' || typeof journal.read !== 'function') {
     throw new ConfigError('createDemoSession requires a durable journal with record() and read()');
   }
-  const killSwitch = assertKillSwitch(options.killSwitch ?? createKillSwitch()); let tradesToday = 0;
+  const killSwitch = assertKillSwitch(options.killSwitch ?? createKillSwitch());
+  // Demo exchange wallet equity is deliberately never read for sizing. The
+  // session owns a small virtual ledger; operational PnL reconciliation is
+  // performed from fills rather than the Demo wallet's seeded balance.
+  const virtualEquityUsd = options.virtualEquityUsd ?? 300;
+  if (!Number.isFinite(virtualEquityUsd) || virtualEquityUsd !== 300) throw new ConfigError('DEMO virtual equity is fixed at 300 USDT');
+  let tradesToday = 0;
   const view = (market) => ({ markPrice: market.markPrice, bestBid: market.bid, bestAsk: market.ask, instrument: market.instrument ? toRiskInstrumentView(market.instrument) : undefined });
-  return Object.freeze({ mode: 'DEMO', adapterKind: 'DEMO', journal, getAccountState: () => adapter.getAccountState(), getOpenPositions: () => adapter.getOpenPositions(), async getPosition(symbol) { const normalized = normalizeSymbol(symbol); return normalized.ok ? adapter.getPosition(normalized.value) : null; },
-    async submit({ proposal, market } = {}) { const account = { ...toRiskAccountView(await adapter.getAccountState()), tradesToday }; const riskResult = evaluateTrade({ proposal, account, market: view(market), riskConfig: options.riskConfig, killSwitchEngaged: killSwitch.isEngaged() }); if (!riskResult.approved) return { approved: false, executed: false, riskResult, reasonCode: riskResult.reasonCode, message: riskResult.message }; const executionResult = await adapter.openPosition({ proposal, riskResult, market }); if (!executionResult.ok) return { approved: true, executed: false, riskResult, executionResult, reasonCode: executionResult.reasonCode, message: executionResult.message }; tradesToday += 1; return { approved: true, executed: true, riskResult, executionResult }; },
-    reducePosition: (input) => adapter.reducePosition(input), onMarketUpdate: (market) => adapter.onMarketUpdate(market), engageKillSwitch: async (reason) => killSwitch.engage(reason), disengageKillSwitch: async () => killSwitch.disengage(), killSwitchState: () => killSwitch.snapshot(),
+  async function account() {
+    const positions = await adapter.getOpenPositions();
+    return { equityUsd: virtualEquityUsd, availableBalanceUsd: virtualEquityUsd, dailyRealizedPnlUsd: 0, peakEquityUsd: virtualEquityUsd, tradesToday, tradedSymbolsToday: [], openPositions: positions, openOrders: [] };
+  }
+  return Object.freeze({ mode: 'DEMO', adapterKind: 'DEMO', journal, getAccountState: account, getOpenPositions: () => adapter.getOpenPositions(), async getPosition(symbol) { const normalized = normalizeSymbol(symbol); return normalized.ok ? adapter.getPosition(normalized.value) : null; },
+    async submit({ proposal, market } = {}) { const riskResult = evaluateTrade({ proposal, account: toRiskAccountView(await account()), market: view(market), riskConfig: options.riskConfig, killSwitchEngaged: killSwitch.isEngaged() }); if (!riskResult.approved) return { approved: false, executed: false, riskResult, reasonCode: riskResult.reasonCode, message: riskResult.message }; const executionResult = await adapter.openPosition({ proposal, riskResult, market }); if (!executionResult.ok) return { approved: true, executed: false, riskResult, executionResult, reasonCode: executionResult.reasonCode, message: executionResult.message }; tradesToday += 1; return { approved: true, executed: true, riskResult, executionResult }; },
+    async reducePosition(input) { const position = await adapter.getPosition(input?.symbol); return adapter.reducePosition({ ...input, side: position?.side }); }, async closePosition(input) { const position = await adapter.getPosition(input?.symbol); return adapter.closePosition({ ...input, quantity: input?.quantity ?? Number(position?.quantity ?? position?.size), side: position?.side }); }, modifyPositionProtection: (input) => adapter.modifyPositionProtection(input), onMarketUpdate: (market) => adapter.onMarketUpdate(market), engageKillSwitch: async (reason) => killSwitch.engage(reason), disengageKillSwitch: async () => killSwitch.disengage(), killSwitchState: () => killSwitch.snapshot(),
   });
 }
