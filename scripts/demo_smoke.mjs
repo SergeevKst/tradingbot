@@ -90,9 +90,11 @@ async function main() {
     });
     entryOrderId = entry.orderId;
     line('entry accepted', entryOrderId ? 'yes' : 'no');
+    line('entry order id', entryOrderId ?? 'missing');
 
     openedPosition = await waitForPosition(client);
     if (!openedPosition) throw new Error('Demo market entry did not produce a position within the cleanup window.');
+    line('entry fill price', String(openedPosition.avgPrice ?? openedPosition.markPrice ?? 'missing'));
     const protection = protectionFor(openedPosition);
     await client.setTradingStop({
       symbol: DEMO_SYMBOL,
