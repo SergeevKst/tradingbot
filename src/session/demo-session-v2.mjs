@@ -1,4 +1,3 @@
-import { readFile, rename, writeFile } from 'node:fs/promises';
 import { ConfigError } from '../config/config-error.mjs';
 import { normalizeSymbol } from '../domain/proposal.mjs';
 import { evaluateTrade } from '../risk/risk-engine.mjs';
@@ -6,6 +5,7 @@ import { assertKillSwitch, createKillSwitch } from '../risk/kill-switch.mjs';
 import { toRiskInstrumentView } from '../market/instrument-info.mjs';
 import { toRiskAccountView } from '../state/paper-account.mjs';
 import { assertExecutionAdapter } from '../execution/execution-adapter.mjs';
+import { readJson, writeJsonAtomic } from '../state/jsonl-file.mjs';
 
 /** DEMO port parity: submit/reducePosition/account/position/kill-switch. */
 export async function createDemoSession(options) {
@@ -29,7 +29,7 @@ export async function createDemoSession(options) {
   let persisted = null;
   if (stateFile) {
     try {
-      persisted = JSON.parse(await readFile(stateFile, 'utf8'));
+      persisted = await readJson(stateFile);
     } catch (error) {
       if (error?.code !== 'ENOENT') throw new ConfigError('DEMO virtual-account state is unreadable; refusing to reset limits implicitly');
     }
@@ -42,9 +42,7 @@ export async function createDemoSession(options) {
   let peakEquityUsd = persisted?.peakEquityUsd ?? virtualEquityUsd;
   async function persist() {
     if (!stateFile) return;
-    const state = JSON.stringify({ virtualEquityUsd, tradesToday, dailyRealizedPnlUsd, peakEquityUsd });
-    await writeFile(`${stateFile}.tmp`, state);
-    await rename(`${stateFile}.tmp`, stateFile);
+    await writeJsonAtomic(stateFile, JSON.stringify({ virtualEquityUsd, tradesToday, dailyRealizedPnlUsd, peakEquityUsd }));
   }
   const view = (market) => ({ markPrice: market.markPrice, bestBid: market.bid, bestAsk: market.ask, instrument: market.instrument ? toRiskInstrumentView(market.instrument) : undefined });
   async function account() {
