@@ -27,3 +27,45 @@ test('DEMO adapter attaches exchange-side SL/TP and rejects budget/live-like inp
   const result = await adapter.openPosition({ proposal, riskResult }); assert.equal(result.ok, true); assert.equal(calls[0].stopLoss, '90'); assert.equal(calls[0].takeProfit, '120'); assert.equal(calls[0].tpslMode, 'Full');
   const denied = await adapter.openPosition({ proposal: { ...proposal, entryPrice: 200 }, riskResult: { approved: true, estimatedQuantity: 2 } }); assert.equal(denied.ok, false); assert.equal(calls.length, 1);
 });
+
+test('DEMO mock lifecycle: open → protect → modify → partial → full → FLAT', async () => {
+  const calls = [];
+  let position = null;
+  let order = 0;
+  const client = {
+    demo: true,
+    baseUrl: DEMO_REST_BASE_URL,
+    async placeOrder(body) {
+      calls.push({ kind: 'order', body });
+      order += 1;
+      if (!body.reduceOnly) position = { symbol: body.symbol, size: body.qty, side: body.side, avgPrice: '100' };
+      else if (position) {
+        const remaining = Number(position.size) - Number(body.qty);
+        position = remaining > 0 ? { ...position, size: String(remaining) } : null;
+      }
+      return { orderId: `d-${order}` };
+    },
+    async setTradingStop(body) { calls.push({ kind: 'protection', body }); return {}; },
+  };
+  const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider: async () => ({ positions: position ? [position] : [] }) });
+  const proposal = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLossPrice: 99, takeProfitPrice: 104 };
+
+  const opened = await adapter.openPosition({ proposal, riskResult: { approved: true, estimatedQuantity: 2 } });
+  assert.equal(opened.ok, true);
+  assert.deepEqual(calls[0].body, { symbol: 'BTCUSDT', side: 'Buy', orderType: 'Market', qty: '2', timeInForce: 'IOC', positionIdx: 0, reduceOnly: false, takeProfit: '104', stopLoss: '99', tpslMode: 'Full', tpOrderType: 'Market', slOrderType: 'Market' });
+
+  assert.equal((await adapter.modifyPositionProtection({ symbol: 'BTCUSDT', stopLoss: 100, takeProfit: 105 })).ok, true);
+  assert.equal(calls[1].kind, 'protection');
+  assert.equal(calls[1].body.stopLoss, '100');
+  assert.equal(calls[1].body.takeProfit, '105');
+
+  const partial = await adapter.reducePosition({ symbol: 'BTCUSDT', quantity: 1, side: 'LONG' });
+  assert.equal(partial.ok, true);
+  assert.equal(partial.reducedQuantity, 1);
+  assert.equal((await adapter.getPosition('BTCUSDT')).size, '1');
+
+  const closed = await adapter.closePosition({ symbol: 'BTCUSDT', quantity: 1, side: 'LONG' });
+  assert.equal(closed.ok, true);
+  assert.equal(await adapter.getPosition('BTCUSDT'), null);
+  assert.equal((await adapter.getOpenPositions()).length, 0, 'lifecycle must finish FLAT');
+});
