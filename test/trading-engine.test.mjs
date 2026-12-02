@@ -73,6 +73,33 @@ test('ENGINE: a stale member of a multi-symbol universe refuses the entire cycle
   assert.equal(calls.length, 0);
 });
 
+test('ENGINE: a TOP-N scan failure does not stop protection for another open position', async () => {
+  const { session, calls } = dependencies();
+  session.getOpenPositions = async () => [
+    { symbol: 'BADUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 },
+    { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 },
+  ];
+  const engine = createTradingEngine({
+    session,
+    marketData: {
+      getSnapshots: async () => { throw new Error('TOP-10 ticker feed unavailable'); },
+      getSnapshot: async (symbol) => {
+        if (symbol === 'BADUSDT') throw new Error('symbol data unavailable');
+        return snapshot(101);
+      },
+    },
+    trader: { decide: async () => ({ ok: false }) },
+    now: () => NOW,
+    fees: { entryRate: 0.001, exitRate: 0.001 },
+  });
+  await session.journal.record({ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: { opened_at: NOW - 1000, initial_stop_loss: 99, plan, invalidation_conditions: [], reevaluation_triggers: [], fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false } } });
+  await engine.recover();
+  const result = await engine.cycle();
+  assert.equal(result.status, 'INCOMPLETE_SNAPSHOT');
+  assert.equal(calls.filter(([kind]) => kind === 'protect').length, 1);
+  assert.equal(calls[0][1].symbol, 'BTCUSDT');
+});
+
 test('ENGINE: restart replay keeps prior entry identity and never admits it twice', () => {
   const decision = { symbol: 'BTCUSDT', hypothesis: 'breakout', decision_id: 'dec_1' };
   const key = entryDedupeKey(decision);

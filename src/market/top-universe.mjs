@@ -65,5 +65,11 @@ export function createTopUniverseMarketData(options) {
     return Object.freeze(snapshots);
   }
 
-  return Object.freeze({ getSnapshots, timeframes: Object.freeze([...timeframes]), limit });
+  // Protection consumes only a current price, so it intentionally does not
+  // depend on TOP-N membership or the multi-timeframe entry context.
+  async function getSnapshot(symbol) {
+    return adapter.getSnapshot(symbol, { includeCandles: false });
+  }
+
+  return Object.freeze({ getSnapshots, getSnapshot, timeframes: Object.freeze([...timeframes]), limit });
 }

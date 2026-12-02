@@ -263,31 +263,59 @@ export function createTradingEngine(options) {
   async function cycle() {
     if (recovering) return { status: 'RECOVERING' };
     await options.beforeCycle?.();
-    const snapshots = await options.marketData.getSnapshots();
-    if (!Array.isArray(snapshots) || snapshots.length < minSnapshots) return { status: 'INCOMPLETE_SNAPSHOT' };
+    // Entry scanning remains all-or-nothing, but an incomplete TOP-N scan must
+    // never prevent an already-open position from receiving deterministic
+    // protection. Fetch position snapshots independently below when necessary.
+    let snapshots = null;
+    let scanFailure = null;
+    try {
+      snapshots = await options.marketData.getSnapshots();
+    } catch (error) {
+      scanFailure = error;
+      logger.warn('market scan unavailable; continuing per-position protection', { error: error instanceof Error ? error.message : String(error) });
+    }
     const current = now();
-    const usable = snapshots.filter((snapshot) => {
+    const usable = Array.isArray(snapshots) ? snapshots.filter((snapshot) => {
       const at = Date.parse(snapshot.timestamp);
       return Number.isFinite(at) && current - at <= maxSnapshotAgeMs;
-    });
-    // A ranked multi-symbol universe is atomic: trading on a surviving subset
-    // would let an incomplete market cycle change the selection/context.
-    if (usable.length !== snapshots.length || usable.length < minSnapshots) return { status: 'STALE_SNAPSHOT' };
-    const marketOutcomes = [];
-    for (const snapshot of usable) marketOutcomes.push([snapshot, await session.onMarketUpdate(snapshot)]);
+    }) : [];
+    const scanStatus = scanFailure
+      ? 'INCOMPLETE_SNAPSHOT'
+      : (!Array.isArray(snapshots) || snapshots.length < minSnapshots
+        ? 'INCOMPLETE_SNAPSHOT'
+        : (usable.length !== snapshots.length || usable.length < minSnapshots ? 'STALE_SNAPSHOT' : null));
     const positions = await session.getOpenPositions();
+    const positionSnapshots = new Map(usable.map((snapshot) => [snapshot.symbol, snapshot]));
+    for (const position of positions) {
+      if (positionSnapshots.has(position.symbol) || typeof options.marketData.getSnapshot !== 'function') continue;
+      try {
+        const snapshot = await options.marketData.getSnapshot(position.symbol);
+        const at = Date.parse(snapshot?.timestamp);
+        if (snapshot?.symbol === position.symbol && Number.isFinite(at) && current - at <= maxSnapshotAgeMs) positionSnapshots.set(position.symbol, snapshot);
+      } catch (error) {
+        logger.warn('position market data unavailable; skipping only that position', { symbol: position.symbol, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
     const events = [];
     for (const position of positions) {
-      const snapshot = usable.find((item) => item.symbol === position.symbol);
-      if (snapshot) {
+      const snapshot = positionSnapshots.get(position.symbol);
+      if (!snapshot) continue;
+      try {
         const positionEvents = await executePlan(position, snapshot);
         events.push(...positionEvents);
         if (positionEvents.some((event) => event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE)) {
           const currentPosition = await session.getPosition?.(position.symbol);
           if (currentPosition) await askTrader([snapshot], currentPosition, true);
         }
+      } catch (error) {
+        logger.warn('position protection failed; continuing other positions', { symbol: position.symbol, error: error instanceof Error ? error.message : String(error) });
       }
     }
+    // A ranked multi-symbol universe is atomic: trading on a surviving subset
+    // would let an incomplete market cycle change the selection/context.
+    if (scanStatus) return { status: scanStatus, events, protectionOnly: true };
+    const marketOutcomes = [];
+    for (const snapshot of usable) marketOutcomes.push([snapshot, await session.onMarketUpdate(snapshot)]);
     // A stop or take-profit can close a position during the market update before
     // plan execution sees it. Notify the Trader in event-only update mode: it
     // records a fresh decision but cannot reopen exposure from a close event.
