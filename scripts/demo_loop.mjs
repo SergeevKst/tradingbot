@@ -1,0 +1,72 @@
+#!/usr/bin/env node
+/** DEMO-only continuous Trader composition. It never falls back to another host. */
+import { mkdir, open, rm } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { loadConfig } from '../src/config/env.mjs';
+import { loadDemoCredentials, DEMO_SYMBOL } from '../src/config/demo.mjs';
+import { createBybitDemoRestClient } from '../src/demo/rest-client.mjs';
+import { createDemoExecutionAdapter } from '../src/execution/demo-adapter.mjs';
+import { createDemoSession } from '../src/session/demo-session-v2.mjs';
+import { createJournal } from '../src/state/journal.mjs';
+import { createRestMarketDataAdapter } from '../src/market/rest-market-data-adapter.mjs';
+import { createTradingEngine } from '../src/ai/trading-engine.mjs';
+import { createCodexCliTransport } from '../src/providers/codex/codex-cli-transport.mjs';
+import { loadTraderProviderConfig } from '../src/config/codex.mjs';
+import { createTraderDecisionServiceFromConfig } from '../src/ai/trader-decision-service.mjs';
+import { createLogger } from '../src/util/logger.mjs';
+
+async function snapshots(adapter, candleLimit) {
+  const base = await adapter.getSnapshot(DEMO_SYMBOL, { includeCandles: false });
+  const frames = ['1', '3', '5', '15', '60', '240'];
+  const sets = await Promise.all(frames.map(async (frame) => [frame, await adapter.getCandles(DEMO_SYMBOL, frame, candleLimit)]));
+  if (sets.some(([, candles]) => !Array.isArray(candles) || candles.length === 0)) throw new Error('DEMO loop refuses incomplete BTCUSDT multi-timeframe data.');
+  return [{ ...base, candlesByTimeframe: Object.freeze(Object.fromEntries(sets)), candleTimeframe: '1', candles: sets[0][1] }];
+}
+
+async function acquireLock(file) {
+  await mkdir(dirname(file), { recursive: true });
+  try {
+    const handle = await open(file, 'wx');
+    await handle.writeFile(String(process.pid));
+    return async () => { await handle.close(); await rm(file, { force: true }); };
+  } catch (error) {
+    if (error?.code === 'EEXIST') throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution.`);
+    throw error;
+  }
+}
+
+export async function runDemoLoop(dependencies = {}) {
+  const config = dependencies.config ?? loadConfig();
+  if (config.tradingMode !== 'DEMO') throw new Error('demo:loop requires TRADING_MODE=DEMO; no PAPER, TESTNET, or LIVE fallback exists.');
+  const credentials = dependencies.credentials ?? loadDemoCredentials();
+  const logger = dependencies.logger ?? createLogger('DEMO_LOOP');
+  const stateFile = `${config.paper.stateFile}.demo`;
+  const journalFile = `${config.paper.journalFile}.demo`;
+  const releaseLock = await (dependencies.acquireLock ?? acquireLock)(`${stateFile}.lock`);
+  try {
+    const client = dependencies.client ?? createBybitDemoRestClient({ demo: true, baseUrl: config.bybitBaseUrl, apiKey: credentials.apiKey, apiSecret: credentials.apiSecret, category: 'linear' });
+    if (client.baseUrl !== 'https://api-demo.bybit.com') throw new Error('DEMO loop refuses a non-Demo REST endpoint.');
+    await client.getServerTime();
+    const accountProvider = async () => ({ positions: (await client.getPositions({ symbol: DEMO_SYMBOL })).list ?? [] });
+    const [positions, orders] = await Promise.all([client.getPositions({ symbol: DEMO_SYMBOL }), client.getOpenOrders({ symbol: DEMO_SYMBOL })]);
+    const openPositions = (positions.list ?? []).filter((position) => Number(position.size) > 0);
+    const workingOrders = (orders.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus));
+    if (workingOrders.length > 0) throw new Error('DEMO startup reconciliation found working orders; refusing a new entry until they are reconciled.');
+    logger.info('demo startup reconciled', { host: client.baseUrl, symbol: DEMO_SYMBOL, openPositions: openPositions.length, workingOrders: workingOrders.length });
+    const session = await createDemoSession({ adapter: createDemoExecutionAdapter({ demo: true, client, accountProvider }), riskConfig: config.risk, journal: createJournal({ filePath: journalFile }), stateFile });
+    const providerConfig = (dependencies.loadTraderProviderConfig ?? loadTraderProviderConfig)();
+    if (!providerConfig.enabled) throw new Error('demo:loop requires AI_TRADER_ENABLED=true; refusing a disabled Trader.');
+    const trader = (dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig)({ config: providerConfig, transport: (dependencies.createCodexCliTransport ?? createCodexCliTransport)({ command: providerConfig.command ?? 'codex', timeoutMs: providerConfig.timeoutMs, maxCallsPerHour: providerConfig.maxCallsPerHour, logger }), journal: session.journal, logger });
+    const publicAdapter = dependencies.publicAdapter ?? createRestMarketDataAdapter({ baseUrl: config.bybitBaseUrl, category: 'linear', timeoutMs: config.paper.market.requestTimeoutMs });
+    const engine = createTradingEngine({ session, marketData: { getSnapshots: () => snapshots(publicAdapter, config.paper.market.defaultCandleLimit) }, trader, maxSnapshotAgeMs: config.engine.snapshotMaxAgeMs, fees: { entryRate: 0, exitRate: 0 }, budget: { maxCallsPerHour: config.engine.maxCallsPerHour, maxCallsPerDay: config.engine.maxCallsPerDay, maxCostPerDay: config.engine.maxCostPerDay }, logger });
+    await engine.recover();
+    logger.info('demo loop started', { host: client.baseUrl, symbol: DEMO_SYMBOL, trader: `codex:${providerConfig.model}`, virtualEquityUsd: 300 });
+    await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });
+    return engine;
+  } finally {
+    await releaseLock();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await runDemoLoop();

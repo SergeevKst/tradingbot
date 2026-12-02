@@ -9,7 +9,7 @@
 import { loadDemoConfig, loadDemoCredentials, DEMO_SYMBOL } from '../src/config/demo.mjs';
 import { createBybitDemoRestClient } from '../src/demo/rest-client.mjs';
 
-const QUANTITY = '0.001';
+const QUANTITY = '0.002';
 const POLL_ATTEMPTS = 10;
 const POLL_DELAY_MS = 500;
 
@@ -46,6 +46,14 @@ async function waitForPosition(client) {
   return null;
 }
 
+async function waitForFlat(client) {
+  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
+    if (!openPosition(await client.getPositions({ symbol: DEMO_SYMBOL }))) return true;
+    await sleep(POLL_DELAY_MS);
+  }
+  return false;
+}
+
 async function main() {
   const config = loadDemoConfig(process.env);
   const credentials = loadDemoCredentials(process.env);
@@ -65,9 +73,6 @@ async function main() {
     line('host', client.baseUrl);
     line('key loaded', 'yes');
     line('server time', await client.getServerTime());
-    const wallet = await client.getWalletBalance();
-    const coins = wallet.list?.[0]?.coin ?? [];
-    line('wallet coins', coins.map((coin) => `${coin.coin}:${coin.walletBalance}`));
 
     const existing = openPosition(await client.getPositions({ symbol: DEMO_SYMBOL }));
     if (existing) throw new Error(`Refusing smoke run: ${DEMO_SYMBOL} already has an open Demo position.`);
@@ -100,19 +105,32 @@ async function main() {
     });
     line('exchange-side protection', protection);
 
+    const revisedProtection = openedPosition.side === 'Buy'
+      ? { stopLoss: (Number(protection.stopLoss) * 1.001).toFixed(1), takeProfit: (Number(protection.takeProfit) * 0.999).toFixed(1) }
+      : { stopLoss: (Number(protection.stopLoss) * 0.999).toFixed(1), takeProfit: (Number(protection.takeProfit) * 1.001).toFixed(1) };
+    await client.setTradingStop({ symbol: DEMO_SYMBOL, positionIdx: 0, tpslMode: 'Full', stopLoss: revisedProtection.stopLoss, takeProfit: revisedProtection.takeProfit, slOrderType: 'Market', tpOrderType: 'Market' });
+    line('exchange-side protection modified', revisedProtection);
+    const partial = await client.placeOrder({ symbol: DEMO_SYMBOL, side: openedPosition.side === 'Buy' ? 'Sell' : 'Buy', orderType: 'Market', qty: (Number(openedPosition.size) / 2).toFixed(3), timeInForce: 'IOC', positionIdx: 0, reduceOnly: true, orderLinkId: `demo-smoke-partial-${Date.now()}` });
+    const partialPosition = await waitForPosition(client);
+    if (!partialPosition || Number(partialPosition.size) >= Number(openedPosition.size)) throw new Error('Demo partial close was not confirmed by a smaller position.');
+    line('partial close accepted', partial.orderId ?? 'missing');
+    line('partial remaining size', String(partialPosition.size));
+
     const close = await client.placeOrder({
       symbol: DEMO_SYMBOL,
       side: openedPosition.side === 'Buy' ? 'Sell' : 'Buy',
       orderType: 'Market',
-      qty: String(openedPosition.size),
+      qty: String(partialPosition.size),
       timeInForce: 'IOC',
       positionIdx: 0,
       reduceOnly: true,
       orderLinkId: `demo-smoke-close-${Date.now()}`,
     });
-    line('close accepted', close.orderId ? 'yes' : 'no');
+    if (!(await waitForFlat(client))) throw new Error('Demo full close did not reach FLAT state within the reconciliation window.');
+    line('close accepted', close.orderId ?? 'missing');
+    line('flat confirmation', 'verified');
     openedPosition = null;
-    line('result', 'Demo entry, exchange-side SL/TP attachment, and immediate close succeeded.');
+    line('result', 'Demo entry, protection update, partial close, full close, and FLAT confirmation succeeded.');
   } catch (error) {
     operationError = error;
   } finally {
