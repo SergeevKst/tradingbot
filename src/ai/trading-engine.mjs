@@ -150,7 +150,7 @@ export function createTradingEngine(options) {
       let operation;
       if (event.type === TRADE_PLAN_EVENT.MOVE_STOP || event.type === TRADE_PLAN_EVENT.TRAIL_STOP) {
         operation = await session.modifyPositionProtection({ symbol: position.symbol, stopLoss: event.price });
-        if (operation?.ok === false) continue;
+        if (operation?.ok !== true) continue;
         next = { ...next, ...(event.type === TRADE_PLAN_EVENT.MOVE_STOP
           ? { breakeven_applied: true }
           : { trailing_active: true }) };

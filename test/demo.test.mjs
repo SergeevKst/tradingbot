@@ -28,6 +28,15 @@ test('DEMO adapter attaches exchange-side SL/TP and rejects budget/live-like inp
   const denied = await adapter.openPosition({ proposal: { ...proposal, entryPrice: 200 }, riskResult: { approved: true, estimatedQuantity: 2 } }); assert.equal(denied.ok, false); assert.equal(calls.length, 1);
 });
 
+test('DEMO protection refuses a mismatched exchange re-read after bounded reconciliation', async () => {
+  let reads = 0;
+  const client = { demo: true, baseUrl: DEMO_REST_BASE_URL, placeOrder: async () => ({}), setTradingStop: async () => ({}) };
+  const adapter = createDemoExecutionAdapter({ demo: true, client, journal: { record: async () => {} }, accountProvider: async () => { reads += 1; return { positions: [{ symbol: 'BTCUSDT', size: '1', stopLoss: '99', takeProfit: '104' }] }; } });
+  const result = await adapter.modifyPositionProtection({ symbol: 'BTCUSDT', stopLoss: 100, takeProfit: 105 });
+  assert.equal(result.ok, false);
+  assert.equal(reads, 3, 'protection re-read must use the bounded reconciliation ceiling');
+});
+
 test('DEMO mock lifecycle: open → protect → modify → partial → full → FLAT', async () => {
   const calls = [];
   let position = null;
@@ -45,7 +54,7 @@ test('DEMO mock lifecycle: open → protect → modify → partial → full → 
       }
       return { orderId: `d-${order}` };
     },
-    async setTradingStop(body) { calls.push({ kind: 'protection', body }); return {}; },
+    async setTradingStop(body) { calls.push({ kind: 'protection', body }); if (position) position = { ...position, stopLoss: body.stopLoss, takeProfit: body.takeProfit }; return {}; },
     async getOpenOrders({ orderId }) { return { list: [{ orderId, orderStatus: 'Filled', cumExecQty: '1', avgPrice: '101' }] }; },
   };
   const events = [];

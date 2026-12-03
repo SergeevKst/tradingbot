@@ -14,6 +14,8 @@ export function createDemoExecutionAdapter(options) {
   if (!journal || typeof journal.record !== 'function') throw new ConfigError('DemoExecutionAdapter requires a durable journal');
   const sleep = options.sleep ?? (async () => {});
   const killSwitch = options.killSwitch;
+  const protectionTickSize = options.protectionTickSize ?? 0.1;
+  if (!Number.isFinite(protectionTickSize) || protectionTickSize <= 0) throw new ConfigError('DemoExecutionAdapter protectionTickSize must be a finite number > 0');
 
   function admit(proposal, riskResult) {
     if (killSwitch?.isEngaged?.()) return { ok: false, reasonCode: REASON_CODE.KILL_SWITCH_ENGAGED, message: 'Demo kill switch is engaged.' };
@@ -48,6 +50,13 @@ export function createDemoExecutionAdapter(options) {
     const event = createJournalEvent({ eventType: closed ? JOURNAL_EVENT.POSITION_CLOSED : JOURNAL_EVENT.POSITION_PARTIALLY_CLOSED, symbol, side: side === 'Buy' ? 'LONG' : side === 'Sell' ? 'SHORT' : side, quantity: filledQuantity, price: fillPrice, pnl, reason: 'EXCHANGE_CONFIRMED_REDUCE', metadata: { orderId: order.orderId, orderStatus: exchangeOrder.orderStatus, entryPrice, positionBefore: Number(before.size), positionAfter: Number(after?.size ?? 0) } });
     await journal.record(event);
     return { ok: true, event };
+  }
+
+  function matchesProtection(positionValue, requestedValue) {
+    if (requestedValue == null) return true;
+    const actual = Number(positionValue);
+    const requested = Number(requestedValue);
+    return Number.isFinite(actual) && Number.isFinite(requested) && Math.abs(actual - requested) <= protectionTickSize;
   }
 
   const adapter = {
@@ -85,8 +94,8 @@ export function createDemoExecutionAdapter(options) {
     async modifyPositionProtection({ symbol, stopLoss, takeProfit }) {
       if (symbol !== DEMO_SYMBOL) return { ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: 'Demo symbol whitelist refused.' };
       const result = await client.setTradingStop({ symbol, positionIdx: 0, tpslMode: 'Full', ...(stopLoss != null ? { stopLoss: String(stopLoss), slOrderType: 'Market' } : {}), ...(takeProfit != null ? { takeProfit: String(takeProfit), tpOrderType: 'Market' } : {}) });
-      const confirmed = await position(symbol);
-      if (!confirmed) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo protection outcome is ambiguous; position was not found for verification.', result };
+      const confirmed = await position(symbol, (current) => current !== null && matchesProtection(current.stopLoss, stopLoss) && matchesProtection(current.takeProfit, takeProfit));
+      if (!confirmed || !matchesProtection(confirmed.stopLoss, stopLoss) || !matchesProtection(confirmed.takeProfit, takeProfit)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo protection outcome is ambiguous; requested exchange protection was not verified.', result };
       return { ok: true, result, position: confirmed, protection: { stopLoss, takeProfit, exchangeSide: true } };
     },
     getAccountState: async () => accountProvider(),

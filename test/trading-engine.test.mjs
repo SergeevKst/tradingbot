@@ -25,7 +25,7 @@ function dependencies() {
     journal: { record: async (event) => events.push(event), read: async () => ({ events }) },
     onMarketUpdate: async () => {},
     getOpenPositions: async () => [{ symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 }],
-    modifyPositionProtection: async (input) => calls.push(['protect', input]),
+    modifyPositionProtection: async (input) => { calls.push(['protect', input]); return { ok: true }; },
     closePosition: async (input) => calls.push(['close', input]),
     submit: async () => ({ executed: false }),
     killSwitchState: () => ({ engaged: false }),
@@ -44,6 +44,18 @@ test('ENGINE: a persisted plan moves fee-aware break-even exactly once and journ
   assert.equal(events.at(-1).eventType, JOURNAL_EVENT.TRADE_PLAN_ACTION);
   await engine.cycle();
   assert.equal(calls.filter(([kind]) => kind === 'protect').length, 1, 'recovered state suppresses duplicate protection');
+});
+
+test('ENGINE: unconfirmed protection remains pending and retries on the next bounded cycle', async () => {
+  const { session, events, calls } = dependencies();
+  session.modifyPositionProtection = async (input) => { calls.push(['protect', input]); return { ok: false }; };
+  await session.journal.record({ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: { opened_at: NOW - 1000, initial_stop_loss: 99, plan, invalidation_conditions: [], reevaluation_triggers: [], fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false } } });
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot()] }, trader: { decide: async () => ({ ok: false }) }, now: () => NOW, fees: { entryRate: 0.001, exitRate: 0.001 } });
+  await engine.recover();
+  await engine.cycle();
+  await engine.cycle();
+  assert.equal(calls.filter(([kind]) => kind === 'protect').length, 2);
+  assert.equal(events.filter((event) => event.metadata?.kind === 'PLAN_STATE').length, 1, 'failed protection must not persist a completed plan state');
 });
 
 test('ENGINE: stale snapshots refuse both entry scans and actions', async () => {
