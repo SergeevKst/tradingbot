@@ -87,9 +87,12 @@ export async function runDemoLoop(dependencies = {}) {
     const client = dependencies.client ?? createBybitDemoRestClient({ demo: true, baseUrl: config.bybitBaseUrl, apiKey: credentials['apiKey'], apiSecret: credentials['apiSecret'], category: 'linear' });
     if (client.baseUrl !== 'https://api-demo.bybit.com') throw new Error('DEMO loop refuses a non-Demo REST endpoint.');
     await bounded('startup server-time', () => client.getServerTime());
-    // Goal 2: startup reconciliation covers the WHOLE linear Demo category, not
-    // one symbol. Working orders anywhere must be reconciled before entry.
-    const [positions, orders] = await bounded('startup reconciliation', () => Promise.all([client.getPositions({}), client.getOpenOrders({})]));
+    // Goal 2: startup reconciliation covers the WHOLE linear USDT perp scope.
+    // api-demo refuses unfiltered /position/list and /order/realtime (retCode
+    // 10001) but accepts settleCoin=USDT, which is exactly the tradeable Demo
+    // scope (the instruments layer pins every order to USDT settlement).
+    const SCOPE = { settleCoin: 'USDT' };
+    const [positions, orders] = await bounded('startup reconciliation', () => Promise.all([client.getPositions(SCOPE), client.getOpenOrders(SCOPE)]));
     const openPositions = (positions.list ?? []).filter((position) => Number(position.size) > 0);
     const workingOrders = (orders.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus));
     if (workingOrders.length > 0) throw new Error('DEMO startup reconciliation found working orders; refusing a new entry until they are reconciled.');
@@ -109,7 +112,7 @@ export async function runDemoLoop(dependencies = {}) {
     const startupPositionSymbols = openPositions.map((position) => position.symbol).filter((symbol) => typeof symbol === 'string');
     const session = await createDemoSession({ adapter: createDemoExecutionAdapter({
       demo: true, client,
-      accountProvider: async () => ({ positions: (await bounded('account position reconciliation', () => client.getPositions({}))).list ?? [] }),
+      accountProvider: async () => ({ positions: (await bounded('account position reconciliation', () => client.getPositions(SCOPE))).list ?? [] }),
       journal, killSwitch,
       symbolAllowlistProvider: async () => [...new Set([...scannedUniverse, ...startupPositionSymbols])],
     }), riskConfig: config.risk, journal, stateFile, killSwitch });
