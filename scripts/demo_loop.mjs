@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** DEMO-only continuous Trader composition. It never falls back to another host. */
-import { mkdir, open, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../src/config/env.mjs';
@@ -14,10 +14,22 @@ import { createTradingEngine } from '../src/ai/trading-engine.mjs';
 import { createCodexCliTransport } from '../src/providers/codex/codex-cli-transport.mjs';
 import { loadTraderProviderConfig } from '../src/config/codex.mjs';
 import { createTraderDecisionServiceFromConfig } from '../src/ai/trader-decision-service.mjs';
+import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
 import { createLogger } from '../src/util/logger.mjs';
 import { NetworkError } from '../src/errors/taxonomy.mjs';
 
 export const DEMO_MARKET_STEP_TIMEOUT_MS = 75_000;
+
+/** Resolve the only permitted controlled source without changing the default Codex path. */
+export async function createDemoTrader({ config, providerConfig, transport, journal, logger, readArtifact = readFile, createCodexTrader = createTraderDecisionServiceFromConfig }) {
+  const controlledFile = config.engine.demoControlledVerdictFile;
+  if (controlledFile === '') {
+    return { trader: createCodexTrader({ config: providerConfig, transport, journal, logger }), name: `codex:${providerConfig.model}` };
+  }
+  if (config.tradingMode !== 'DEMO') throw new Error('DEMO_CONTROLLED_VERDICT_FILE is DEMO-only; refusing non-DEMO execution.');
+  const artifact = JSON.parse(await readArtifact(controlledFile, 'utf8'));
+  return { trader: createControlledDemoTrader(artifact, journal), name: 'controlled-demo-verdict' };
+}
 
 async function bounded(step, operation) {
   let timer;
@@ -76,11 +88,20 @@ export async function runDemoLoop(dependencies = {}) {
     const session = await createDemoSession({ adapter: createDemoExecutionAdapter({ demo: true, client, accountProvider, journal }), riskConfig: config.risk, journal, stateFile });
     const providerConfig = (dependencies.loadTraderProviderConfig ?? loadTraderProviderConfig)();
     if (!providerConfig.enabled) throw new Error('demo:loop requires AI_TRADER_ENABLED=true; refusing a disabled Trader.');
-    const trader = (dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig)({ config: providerConfig, transport: (dependencies.createCodexCliTransport ?? createCodexCliTransport)({ command: providerConfig.command, timeoutMs: providerConfig.timeoutMs, maxCallsPerHour: providerConfig.maxCallsPerHour, env: providerConfig.childEnv, logger }), journal: session.journal, logger });
+    const traderSource = await createDemoTrader({
+      config,
+      providerConfig,
+      transport: (dependencies.createCodexCliTransport ?? createCodexCliTransport)({ command: providerConfig.command, timeoutMs: providerConfig.timeoutMs, maxCallsPerHour: providerConfig.maxCallsPerHour, env: providerConfig.childEnv, logger }),
+      journal: session.journal,
+      logger,
+      readArtifact: dependencies.readArtifact ?? readFile,
+      createCodexTrader: dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig,
+    });
+    const trader = traderSource.trader;
     const publicAdapter = dependencies.publicAdapter ?? createRestMarketDataAdapter({ baseUrl: config.bybitBaseUrl, category: 'linear', timeoutMs: config.paper.market.requestTimeoutMs });
     const engine = createTradingEngine({ session, marketData: { getSnapshots: () => snapshots(publicAdapter, config.paper.market.defaultCandleLimit, trace) }, trader, maxSnapshotAgeMs: config.engine.snapshotMaxAgeMs, fees: { entryRate: 0, exitRate: 0 }, budget: { maxCallsPerHour: config.engine.maxCallsPerHour, maxCallsPerDay: config.engine.maxCallsPerDay, maxCostPerDay: config.engine.maxCostPerDay }, logger });
     await engine.recover();
-    logger.info('demo loop started', { host: client.baseUrl, symbol: DEMO_SYMBOL, trader: `codex:${providerConfig.model}`, virtualEquityUsd: 300 });
+    logger.info('demo loop started', { host: client.baseUrl, symbol: DEMO_SYMBOL, trader: traderSource.name, virtualEquityUsd: 300 });
     await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });
     return engine;
   } finally {

@@ -1,0 +1,63 @@
+/**
+ * Explicit DEMO-only controlled-decision seam for operator-authorized evidence.
+ *
+ * It reuses the normal TradingEngine trader port, but makes provenance durable:
+ * controlled outcomes are never presented as Codex calls and never consume model
+ * budget. The composition root is responsible for refusing this seam outside
+ * DEMO mode.
+ */
+import { ConfigError } from '../config/config-error.mjs';
+import { createJournalEvent, JOURNAL_EVENT } from '../state/journal.mjs';
+import { createScriptedTrader } from './scripted-trader.mjs';
+
+export const CONTROLLED_DEMO_ORIGIN = 'controlled';
+
+/**
+ * @param {unknown} artifact Parsed JSON array in the existing scripted-trader outcome schema.
+ * @param {{ record: (event: object) => Promise<void> }} journal
+ */
+export function createControlledDemoTrader(artifact, journal) {
+  if (!journal || typeof journal.record !== 'function') {
+    throw new ConfigError('controlled DEMO trader requires a durable journal');
+  }
+  const scripted = createScriptedTrader(artifact);
+  return Object.freeze({
+    controlledDemoEvidence: true,
+    async decide(request) {
+      const outcome = await scripted.decide(request);
+      const decision = outcome?.decision ?? null;
+      const symbol = typeof decision?.symbol === 'string' ? decision.symbol : null;
+      const action = typeof decision?.action === 'string' ? decision.action : null;
+      const artifactRecord = Object.freeze({ origin: CONTROLLED_DEMO_ORIGIN, outcome });
+      await journal.record(createJournalEvent({
+        eventType: JOURNAL_EVENT.AI_DECISION_CALL,
+        symbol,
+        reason: 'CONTROLLED_TEST_DECISION',
+        metadata: {
+          origin: CONTROLLED_DEMO_ORIGIN,
+          controlled_test_decision: true,
+          artifact: artifactRecord,
+          cost: { estimated: false, spent: false, input: 0, output: 0, unit: 'tokens' },
+          status: outcome?.ok === true ? 'OK' : String(outcome?.status ?? 'CONTROLLED_REFUSAL'),
+        },
+      }));
+      if (outcome?.ok === true && decision !== null) {
+        await journal.record(createJournalEvent({
+          eventType: JOURNAL_EVENT.AI_DECISION_ACCEPTED,
+          symbol,
+          reason: action,
+          metadata: { origin: CONTROLLED_DEMO_ORIGIN, controlled_test_decision: true, artifact: artifactRecord },
+        }));
+      } else {
+        await journal.record(createJournalEvent({
+          eventType: JOURNAL_EVENT.AI_DECISION_REJECTED,
+          symbol,
+          reason: String(outcome?.status ?? 'CONTROLLED_REFUSAL'),
+          metadata: { origin: CONTROLLED_DEMO_ORIGIN, controlled_test_decision: true, artifact: artifactRecord },
+        }));
+      }
+      return outcome;
+    },
+    calls: () => scripted.calls(),
+  });
+}

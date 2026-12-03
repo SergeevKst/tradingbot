@@ -27,6 +27,18 @@ test('DEMO virtual PnL and high-water mark replay identically after restart from
   assert.deepEqual(afterRestart, beforeRestart);
 });
 
+test('DEMO session exposes canonical positions for the Risk Engine account projection', async () => {
+  const adapter = {
+    kind: () => 'DEMO', canPlaceRealOrders: false,
+    getAccountState: async () => ({}), getOpenPositions: async () => [], getPosition: async () => null,
+    openPosition: async () => ({ ok: false }), closePosition: async () => ({ ok: false }), modifyPositionProtection: async () => ({ ok: false }), onMarketUpdate: async () => ({ closed: [], updated: 0 }),
+  };
+  const session = await createDemoSession({ adapter, journal: { async record() {}, async read() { return { events: [] }; } } });
+  const account = await session.getAccountState();
+  assert.deepEqual(account.positions, []);
+  assert.equal(account.openPositions, account.positions, 'the observer alias must refer to the Risk Engine collection');
+});
+
 test('DEMO exchange virtual ledger accumulates multi-fill fees, funding, unrealized PnL and resets UTC daily counters', () => {
   const ledger = buildDemoVirtualLedger({
     timestamp: Date.parse('2026-01-02T00:00:01.000Z'),

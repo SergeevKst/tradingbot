@@ -12,6 +12,7 @@ export const DEFAULT_ENGINE_CONFIG = Object.freeze({
   maxCostPerDay: 100_000,
   killSwitchFile: 'data/paper/KILL_SWITCH',
   scriptedTraderFile: '',
+  demoControlledVerdictFile: '',
 });
 
 export function loadEngineConfig(env = process.env) {
@@ -24,6 +25,7 @@ export function loadEngineConfig(env = process.env) {
   const maxCostPerDay = parseNumber(env.PAPER_ENGINE_MAX_COST_PER_DAY, { field: 'PAPER_ENGINE_MAX_COST_PER_DAY', fallback: DEFAULT_ENGINE_CONFIG.maxCostPerDay, min: 0, max: 1_000_000_000 });
   const killSwitchFile = String(env.PAPER_ENGINE_KILL_SWITCH_FILE ?? DEFAULT_ENGINE_CONFIG.killSwitchFile).trim();
   const scriptedTraderFile = String(env.PAPER_ENGINE_SCRIPTED_TRADER_FILE ?? DEFAULT_ENGINE_CONFIG.scriptedTraderFile).trim();
+  const demoControlledVerdictFile = String(env.DEMO_CONTROLLED_VERDICT_FILE ?? DEFAULT_ENGINE_CONFIG.demoControlledVerdictFile).trim();
   if (killSwitchFile === '') throw new ConfigError('PAPER_ENGINE_KILL_SWITCH_FILE must not be empty', { field: 'PAPER_ENGINE_KILL_SWITCH_FILE' });
-  return Object.freeze({ intervalMs, topN, snapshotMaxAgeMs, maxBackoffMs, maxCallsPerHour, maxCallsPerDay, maxCostPerDay, killSwitchFile, scriptedTraderFile });
+  return Object.freeze({ intervalMs, topN, snapshotMaxAgeMs, maxBackoffMs, maxCallsPerHour, maxCallsPerDay, maxCostPerDay, killSwitchFile, scriptedTraderFile, demoControlledVerdictFile });
 }

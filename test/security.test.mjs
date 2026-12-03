@@ -558,6 +558,7 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/ai/auditor/auditor.mjs',
     'src/ai/analysis-schema.mjs',
     'src/ai/context-builder.mjs',
+    'src/ai/controlled-demo-trader.mjs',
     'src/ai/coordination/control-store.mjs',
     'src/ai/coordination/generation-guard.mjs',
     'src/ai/coordination/release-state.mjs',

@@ -152,7 +152,10 @@ export async function createDemoSession(options) {
     // the seeded Demo wallet or an open position's unrealized mark.
     await refreshVirtualLedger();
     const positions = await adapter.getOpenPositions();
-    return { ...virtualLedger, dailyRealizedPnlUsd, peakEquityUsd, tradesToday, tradedSymbolsToday: [], openPositions: positions, openOrders: [] };
+    // `toRiskAccountView` consumes the canonical `positions` collection. Keep
+    // the legacy `openPositions` alias for existing session observers, but do
+    // not hand the Risk Engine an account shape that cannot be projected.
+    return { ...virtualLedger, dailyRealizedPnlUsd, peakEquityUsd, tradesToday, tradedSymbolsToday: [], positions, openPositions: positions, openOrders: [] };
   }
   return Object.freeze({ mode: 'DEMO', adapterKind: 'DEMO', journal, getAccountState: account, getOpenPositions: () => adapter.getOpenPositions(), async getPosition(symbol) { const normalized = normalizeSymbol(symbol); return normalized.ok ? adapter.getPosition(normalized.value) : null; },
     async submit({ proposal, market } = {}) { const riskResult = evaluateTrade({ proposal, account: toRiskAccountView(await account()), market: view(market), riskConfig: options.riskConfig, killSwitchEngaged: killSwitch.isEngaged() }); if (!riskResult.approved) return { approved: false, executed: false, riskResult, reasonCode: riskResult.reasonCode, message: riskResult.message }; const executionResult = await adapter.openPosition({ proposal, riskResult, market }); if (!executionResult.ok) return { approved: true, executed: false, riskResult, executionResult, reasonCode: executionResult.reasonCode, message: executionResult.message }; tradesToday += 1; await persist(); return { approved: true, executed: true, riskResult, executionResult }; },

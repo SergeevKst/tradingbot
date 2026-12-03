@@ -193,7 +193,11 @@ export function createTradingEngine(options) {
         budget = replayEngineBudget(replay?.events ?? [], now());
       }
       const refusal = budgetRefusal(budget, options.budget);
-      if (refusal !== null) {
+      // Controlled evidence is an explicitly DEMO-only trader source. It never
+      // invokes a provider and writes zero-spend telemetry, so model-call/cost
+      // caps must not suppress the separately authorised mechanical proof.
+      const controlledDemoEvidence = session.mode === 'DEMO' && options.trader?.controlledDemoEvidence === true;
+      if (refusal !== null && !controlledDemoEvidence) {
         await record(JOURNAL_EVENT.AI_DECISION_CALL, null, refusal, { cost: { estimated: true, spent: false, input: 0, output: 0, unit: 'tokens' }, status: refusal });
         return { status: 'BUDGET_REFUSED', reason: refusal };
       }
