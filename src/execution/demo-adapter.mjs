@@ -6,6 +6,34 @@ import { createJournalEvent, JOURNAL_EVENT } from '../state/journal.mjs';
 
 const RECONCILE_ATTEMPTS = 3;
 
+/** Translate a raw Bybit V5 row into TradingEngine's position shape. */
+export function normalizeDemoPosition(raw) {
+  if (raw === null || typeof raw !== 'object') return null;
+  const side = raw.side === 'Buy' ? 'LONG' : raw.side === 'Sell' ? 'SHORT' : null;
+  const quantity = Number(raw.size);
+  const entryPrice = Number(raw.entryPrice ?? raw.avgPrice);
+  if (typeof raw.symbol !== 'string' || raw.symbol === '' || side === null || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(entryPrice) || entryPrice <= 0) return null;
+  const optionalNumber = (value) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  };
+  const positionIdx = Number(raw.positionIdx);
+  const riskId = Number(raw.riskId);
+  return Object.freeze({
+    symbol: raw.symbol,
+    side,
+    quantity,
+    entryPrice,
+    leverage: optionalNumber(raw.leverage) ?? 1,
+    stopLoss: optionalNumber(raw.stopLoss),
+    takeProfit: optionalNumber(raw.takeProfit),
+    markPrice: optionalNumber(raw.markPrice),
+    unrealizedPnlUsd: Number.isFinite(Number(raw.unrealisedPnl)) ? Number(raw.unrealisedPnl) : 0,
+    positionIdx: Number.isSafeInteger(positionIdx) ? positionIdx : 0,
+    riskId: Number.isSafeInteger(riskId) ? riskId : undefined,
+  });
+}
+
 export function createDemoExecutionAdapter(options) {
   if (!options || options.demo !== true) throw new ConfigError('DemoExecutionAdapter requires explicit demo=true');
   const { client, accountProvider, journal } = options;
@@ -30,7 +58,7 @@ export function createDemoExecutionAdapter(options) {
     let latest = null;
     for (let attempt = 0; attempt < RECONCILE_ATTEMPTS; attempt += 1) {
       const account = await accountProvider();
-      latest = account.positions?.find((item) => item.symbol === symbol && Number(item.size) > 0) ?? null;
+      latest = (account.positions ?? []).map(normalizeDemoPosition).find((item) => item?.symbol === symbol) ?? null;
       if (predicate(latest)) return latest;
       if (attempt + 1 < RECONCILE_ATTEMPTS) await sleep(50 * (2 ** attempt));
     }
@@ -42,12 +70,12 @@ export function createDemoExecutionAdapter(options) {
     const exchangeOrder = (orderStatus.list ?? []).find((item) => item.orderId === order.orderId) ?? null;
     if (!exchangeOrder || !['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo reduce outcome is ambiguous; exchange order fill status was not confirmed.', order, position: after };
     const filledQuantity = Number(exchangeOrder.cumExecQty ?? exchangeOrder.qty);
-    const fillPrice = Number(exchangeOrder.avgPrice ?? after?.avgPrice ?? before.avgPrice);
-    const entryPrice = Number(before.avgPrice);
+    const fillPrice = Number(exchangeOrder.avgPrice ?? after?.entryPrice ?? before.entryPrice);
+    const entryPrice = Number(before.entryPrice);
     if (!Number.isFinite(filledQuantity) || filledQuantity <= 0 || !Number.isFinite(fillPrice) || !Number.isFinite(entryPrice)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo reduce outcome has no canonical exchange fill price or quantity.', order, position: after };
-    const closed = after === null || Number(after.size) === 0;
+    const closed = after === null || after.quantity === 0;
     const pnl = (side === 'LONG' || side === 'Buy' ? fillPrice - entryPrice : entryPrice - fillPrice) * filledQuantity;
-    const event = createJournalEvent({ eventType: closed ? JOURNAL_EVENT.POSITION_CLOSED : JOURNAL_EVENT.POSITION_PARTIALLY_CLOSED, symbol, side: side === 'Buy' ? 'LONG' : side === 'Sell' ? 'SHORT' : side, quantity: filledQuantity, price: fillPrice, pnl, reason: 'EXCHANGE_CONFIRMED_REDUCE', metadata: { orderId: order.orderId, orderStatus: exchangeOrder.orderStatus, entryPrice, positionBefore: Number(before.size), positionAfter: Number(after?.size ?? 0) } });
+    const event = createJournalEvent({ eventType: closed ? JOURNAL_EVENT.POSITION_CLOSED : JOURNAL_EVENT.POSITION_PARTIALLY_CLOSED, symbol, side: side === 'Buy' ? 'LONG' : side === 'Sell' ? 'SHORT' : side, quantity: filledQuantity, price: fillPrice, pnl, reason: 'EXCHANGE_CONFIRMED_REDUCE', metadata: { orderId: order.orderId, orderStatus: exchangeOrder.orderStatus, entryPrice, positionBefore: before.quantity, positionAfter: after?.quantity ?? 0 } });
     await journal.record(event);
     return { ok: true, event };
   }
@@ -80,13 +108,13 @@ export function createDemoExecutionAdapter(options) {
     async reducePosition({ symbol, quantity, side }) {
       const before = await position(symbol);
       if (symbol !== DEMO_SYMBOL || !before || !Number.isFinite(quantity) || quantity <= 0 || !side) return { ok: false, reasonCode: REASON_CODE.UNREPRESENTABLE_QUANTITY, message: 'Invalid Demo reduce request.' };
-      const requested = Math.min(quantity, Number(before.size));
+      const requested = Math.min(quantity, before.quantity);
       const order = await client.placeOrder({ symbol, side: side === 'LONG' || side === 'Buy' ? 'Sell' : 'Buy', orderType: 'Market', qty: String(requested), timeInForce: 'IOC', positionIdx: 0, reduceOnly: true });
-      const after = await position(symbol, (current) => current === null || Number(current.size) < Number(before.size));
-      if (after && Number(after.size) >= Number(before.size)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo reduce was not confirmed by a smaller exchange position.', order };
+      const after = await position(symbol, (current) => current === null || current.quantity < before.quantity);
+      if (after && after.quantity >= before.quantity) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo reduce was not confirmed by a smaller exchange position.', order };
       const confirmation = await confirmedExit({ symbol, side, before, order, after });
       if (!confirmation.ok) return confirmation;
-      return { ok: true, order, position: after, reducedQuantity: Number(before.size) - Number(after?.size ?? 0), fill: confirmation.event };
+      return { ok: true, order, position: after, reducedQuantity: before.quantity - (after?.quantity ?? 0), fill: confirmation.event };
     },
     async closePosition({ symbol, quantity, side }) {
       return this.reducePosition({ symbol, quantity, side });
@@ -100,7 +128,7 @@ export function createDemoExecutionAdapter(options) {
     },
     getAccountState: async () => accountProvider(),
     getPosition: async (symbol) => position(symbol),
-    getOpenPositions: async () => [...((await accountProvider()).positions ?? [])],
+    getOpenPositions: async () => (await accountProvider()).positions.map(normalizeDemoPosition).filter((item) => item !== null),
     onMarketUpdate: async () => ({ closed: [], updated: 0, errors: [] }),
   };
   return assertExecutionAdapter(Object.freeze(adapter));

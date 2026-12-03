@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { loadDemoConfig, DEMO_REST_BASE_URL } from '../src/config/demo.mjs';
 import { createBybitDemoRestClient } from '../src/demo/rest-client.mjs';
-import { createDemoExecutionAdapter } from '../src/execution/demo-adapter.mjs';
+import { createDemoExecutionAdapter, normalizeDemoPosition } from '../src/execution/demo-adapter.mjs';
 import { NetworkError } from '../src/errors/taxonomy.mjs';
 
 test('DEMO smoke confirms post-entry position state through the session adapter', async () => {
@@ -38,8 +38,14 @@ test('DEMO private REST aborts a response body stall with the named endpoint', a
   await assert.rejects(() => client.getPositions({ symbol: 'BTCUSDT' }), (error) => error instanceof NetworkError && error.message.includes('/v5/position/list'));
 });
 
+test('DEMO position normalization maps Bybit rows into TradingEngine fields', () => {
+  const position = normalizeDemoPosition({ symbol: 'BTCUSDT', positionIdx: '0', side: 'Buy', size: '0.002', entryPrice: '61234.5', leverage: '5', riskId: '1', stopLoss: '60000', takeProfit: '63000', markPrice: '61400', unrealisedPnl: '0.331' });
+  assert.deepEqual(position, { symbol: 'BTCUSDT', side: 'LONG', quantity: 0.002, entryPrice: 61234.5, leverage: 5, stopLoss: 60000, takeProfit: 63000, markPrice: 61400, unrealizedPnlUsd: 0.331, positionIdx: 0, riskId: 1 });
+  assert.equal(normalizeDemoPosition({ symbol: 'BTCUSDT', side: 'None', size: '0', entryPrice: '0' }), null);
+});
+
 test('DEMO adapter attaches exchange-side SL/TP and rejects budget/live-like inputs', async () => {
-  const calls = []; let positions = []; const client = { demo: true, baseUrl: DEMO_REST_BASE_URL, placeOrder: async (body) => { calls.push(body); positions = [{ symbol: body.symbol, size: body.qty, side: body.side }]; return { orderId: 'd-1' }; }, setTradingStop: async () => ({}) };
+  const calls = []; let positions = []; const client = { demo: true, baseUrl: DEMO_REST_BASE_URL, placeOrder: async (body) => { calls.push(body); positions = [{ symbol: body.symbol, size: body.qty, side: body.side, avgPrice: '100' }]; return { orderId: 'd-1' }; }, setTradingStop: async () => ({}) };
   const accountProvider = async () => ({ positions }); const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider, journal: { record: async () => {} } });
   const proposal = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLossPrice: 90, takeProfitPrice: 120 }; const riskResult = { approved: true, estimatedQuantity: 2 };
   const result = await adapter.openPosition({ proposal, riskResult }); assert.equal(result.ok, true); assert.equal(calls[0].stopLoss, '90'); assert.equal(calls[0].takeProfit, '120'); assert.equal(calls[0].tpslMode, 'Full');
@@ -91,7 +97,7 @@ test('DEMO mock lifecycle: open → protect → modify → partial → full → 
   const partial = await adapter.reducePosition({ symbol: 'BTCUSDT', quantity: 1, side: 'LONG' });
   assert.equal(partial.ok, true);
   assert.equal(partial.reducedQuantity, 1);
-  assert.equal((await adapter.getPosition('BTCUSDT')).size, '1');
+  assert.equal((await adapter.getPosition('BTCUSDT')).quantity, 1);
 
   const closed = await adapter.closePosition({ symbol: 'BTCUSDT', quantity: 1, side: 'LONG' });
   assert.equal(closed.ok, true);
