@@ -11,7 +11,10 @@ import { createDemoExecutionAdapter } from '../src/execution/demo-adapter.mjs';
 import { createDemoSession } from '../src/session/demo-session-v2.mjs';
 import { createJournal } from '../src/state/journal.mjs';
 import { createRestMarketDataAdapter } from '../src/market/rest-market-data-adapter.mjs';
+import { createTopUniverseMarketData, ENGINE_TIMEFRAMES } from '../src/market/top-universe.mjs';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
+import { createMarketGate, createFingerprintStore } from '../src/ai/market-gate.mjs';
+import { createOpsControl } from '../src/ops/control.mjs';
 import { createCodexCliTransport } from '../src/providers/codex/codex-cli-transport.mjs';
 import { loadTraderProviderConfig } from '../src/config/codex.mjs';
 import { createTraderDecisionServiceFromConfig } from '../src/ai/trader-decision-service.mjs';
@@ -26,7 +29,7 @@ export const DEMO_MARKET_STEP_TIMEOUT_MS = 75_000;
 export async function createDemoTrader({ config, providerConfig, transport, journal, logger, readArtifact = readFile, createCodexTrader = createTraderDecisionServiceFromConfig }) {
   const controlledFile = config.engine.demoControlledVerdictFile;
   if (controlledFile === '') {
-    return { trader: createCodexTrader({ config: providerConfig, transport, journal, logger }), name: `codex:${providerConfig.model}` };
+    return { trader: createCodexTrader({ config: providerConfig, transport, journal, logger, callPurpose: config.engine.callPurpose }), name: `codex:${providerConfig.model}` };
   }
   if (config.tradingMode !== 'DEMO') throw new Error('DEMO_CONTROLLED_VERDICT_FILE is DEMO-only; refusing non-DEMO execution.');
   const artifact = JSON.parse(await readArtifact(controlledFile, 'utf8'));
@@ -46,6 +49,23 @@ export function createDemoKillSwitchRefresh({ session, killSwitchFile, exists = 
   };
 }
 
+/** Keep servicing symbols executable until a successful read proves them FLAT. */
+export function createDemoPositionAwareAllowlistProvider({ getScannedUniverse, getOpenPositions, startupPositionSymbols = [] }) {
+  const protectedSymbols = new Set(startupPositionSymbols.filter((symbol) => typeof symbol === 'string'));
+  return async () => {
+    try {
+      const openSymbols = new Set((await getOpenPositions())
+        .filter((position) => Number(position?.size) > 0 && typeof position.symbol === 'string')
+        .map((position) => position.symbol));
+      for (const symbol of protectedSymbols) if (!openSymbols.has(symbol)) protectedSymbols.delete(symbol);
+      for (const symbol of openSymbols) protectedSymbols.add(symbol);
+    } catch {
+      // Preserve the last confirmed open set if a reconciliation read fails.
+    }
+    return [...new Set([...(getScannedUniverse() ?? []), ...protectedSymbols])];
+  };
+}
+
 async function bounded(step, operation) {
   let timer;
   try {
@@ -56,16 +76,6 @@ async function bounded(step, operation) {
   } finally {
     clearTimeout(timer);
   }
-}
-
-async function snapshots(adapter, candleLimit, trace) {
-  trace('market_data_fetch_start');
-  const base = await bounded('market-data snapshot', () => adapter.getSnapshot(DEMO_SYMBOL, { includeCandles: false }));
-  const frames = ['1', '3', '5', '15', '60', '240'];
-  const sets = await bounded('market-data candles', () => Promise.all(frames.map(async (frame) => [frame, await adapter.getCandles(DEMO_SYMBOL, frame, candleLimit)])));
-  if (sets.some(([, candles]) => !Array.isArray(candles) || candles.length === 0)) throw new Error('DEMO loop refuses incomplete BTCUSDT multi-timeframe data.');
-  trace('market_data_fetch_end');
-  return [{ ...base, candlesByTimeframe: Object.freeze(Object.fromEntries(sets)), candleTimeframe: '1', candles: sets[0][1] }];
 }
 
 async function acquireLock(file) {
@@ -89,19 +99,46 @@ export async function runDemoLoop(dependencies = {}) {
   const stateFile = `${config.paper.stateFile}.demo`;
   const journalFile = `${config.paper.journalFile}.demo`;
   const releaseLock = await (dependencies.acquireLock ?? acquireLock)(`${stateFile}.lock`);
+  const startedAt = new Date().toISOString();
   try {
-    const client = dependencies.client ?? createBybitDemoRestClient({ demo: true, baseUrl: config.bybitBaseUrl, apiKey: credentials.apiKey, apiSecret: credentials.apiSecret, category: 'linear' });
+    const client = dependencies.client ?? createBybitDemoRestClient({ demo: true, baseUrl: config.bybitBaseUrl, apiKey: credentials['apiKey'], apiSecret: credentials['apiSecret'], category: 'linear' });
     if (client.baseUrl !== 'https://api-demo.bybit.com') throw new Error('DEMO loop refuses a non-Demo REST endpoint.');
     await bounded('startup server-time', () => client.getServerTime());
-    const accountProvider = async () => ({ positions: (await bounded('account position reconciliation', () => client.getPositions({ symbol: DEMO_SYMBOL }))).list ?? [] });
-    const [positions, orders] = await bounded('startup reconciliation', () => Promise.all([client.getPositions({ symbol: DEMO_SYMBOL }), client.getOpenOrders({ symbol: DEMO_SYMBOL })]));
+    // Goal 2: startup reconciliation covers the WHOLE linear USDT perp scope.
+    // api-demo refuses unfiltered /position/list and /order/realtime (retCode
+    // 10001) but accepts settleCoin=USDT, which is exactly the tradeable Demo
+    // scope (the instruments layer pins every order to USDT settlement).
+    const SCOPE = { settleCoin: 'USDT' };
+    const [positions, orders] = await bounded('startup reconciliation', () => Promise.all([client.getPositions(SCOPE), client.getOpenOrders(SCOPE)]));
     const openPositions = (positions.list ?? []).filter((position) => Number(position.size) > 0);
     const workingOrders = (orders.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus));
     if (workingOrders.length > 0) throw new Error('DEMO startup reconciliation found working orders; refusing a new entry until they are reconciled.');
-    logger.info('demo startup reconciled', { host: client.baseUrl, symbol: DEMO_SYMBOL, openPositions: openPositions.length, workingOrders: workingOrders.length });
+    logger.info('demo startup reconciled', { host: client.baseUrl, openPositions: openPositions.length, workingOrders: workingOrders.length });
     const journal = createJournal({ filePath: journalFile });
     const killSwitch = dependencies.killSwitch ?? createKillSwitch();
-    const session = await createDemoSession({ adapter: createDemoExecutionAdapter({ demo: true, client, accountProvider, journal, killSwitch }), riskConfig: config.risk, journal, stateFile, killSwitch });
+    // Goal 1: the file-backed ops control (pause marker, heartbeat, kill wrap).
+    const opsControl = dependencies.opsControl ?? createOpsControl({
+      pauseFile: 'data/paper/OPS_PAUSE',
+      killSwitchFile: config.engine.killSwitchFile,
+      heartbeatFile: 'data/paper/ops-heartbeat.json',
+    });
+    // The execution whitelist follows the universe the loop actually scans,
+    // plus every symbol whose latest reconciliation shows it open. A displaced
+    // symbol remains protected until a later read proves it FLAT.
+    let scannedUniverse = [DEMO_SYMBOL];
+    const startupPositionSymbols = openPositions.map((position) => position.symbol).filter((symbol) => typeof symbol === 'string');
+    const getOpenPositions = async () => (await bounded('account position reconciliation', () => client.getPositions(SCOPE))).list ?? [];
+    const symbolAllowlistProvider = createDemoPositionAwareAllowlistProvider({
+      getScannedUniverse: () => scannedUniverse,
+      getOpenPositions,
+      startupPositionSymbols,
+    });
+    const session = await createDemoSession({ adapter: createDemoExecutionAdapter({
+      demo: true, client,
+      accountProvider: async () => ({ positions: await getOpenPositions() }),
+      journal, killSwitch,
+      symbolAllowlistProvider,
+    }), riskConfig: config.risk, journal, stateFile, killSwitch });
     const refreshKillSwitch = createDemoKillSwitchRefresh({ session, killSwitchFile: config.engine.killSwitchFile, exists: dependencies.exists });
     const providerConfig = (dependencies.loadTraderProviderConfig ?? loadTraderProviderConfig)();
     if (!providerConfig.enabled) throw new Error('demo:loop requires AI_TRADER_ENABLED=true; refusing a disabled Trader.');
@@ -116,9 +153,96 @@ export async function runDemoLoop(dependencies = {}) {
     });
     const trader = traderSource.trader;
     const publicAdapter = dependencies.publicAdapter ?? createRestMarketDataAdapter({ baseUrl: config.bybitBaseUrl, category: 'linear', timeoutMs: config.paper.market.requestTimeoutMs });
-    const engine = createTradingEngine({ session, marketData: { getSnapshots: () => snapshots(publicAdapter, config.paper.market.defaultCandleLimit, trace) }, trader, maxSnapshotAgeMs: config.engine.snapshotMaxAgeMs, fees: { entryRate: 0, exitRate: 0 }, budget: { maxCallsPerHour: config.engine.maxCallsPerHour, maxCallsPerDay: config.engine.maxCallsPerDay, maxCostPerDay: config.engine.maxCostPerDay }, logger, beforeCycle: refreshKillSwitch, beforeSubmit: refreshKillSwitch });
+    // Goal 2: the TOP-10 scan replaces the BTCUSDT-only snapshot path. The
+    // universe re-ranks at most every universeRefreshMs; each cycle fetches
+    // multi-timeframe data for every ranked symbol (all-or-nothing fail-closed,
+    // the same contract paper:loop already enforces).
+    const marketData = dependencies.marketData ?? createTopUniverseMarketData({
+      adapter: publicAdapter,
+      limit: config.engine.topN,
+      timeframes: ENGINE_TIMEFRAMES,
+      candleLimit: config.paper.market.defaultCandleLimit,
+      minTurnover24hUsd: config.engine.minTurnover24hUsd,
+      universeRefreshMs: config.engine.universeRefreshMs,
+      now: dependencies.now,
+    });
+    const tracingMarketData = {
+      getSnapshots: async () => {
+        trace('market_data_fetch_start');
+        const scanned = await marketData.getSnapshots();
+        scannedUniverse = scanned.map((snapshot) => snapshot.symbol);
+        await symbolAllowlistProvider();
+        trace('market_data_fetch_end', { symbols: scannedUniverse.length });
+        return scanned;
+      },
+      getSnapshot: (symbol) => marketData.getSnapshot(symbol),
+    };
+    // Goals 3-5: the deterministic gate decides WHETHER the Trader is called.
+    // Disabling it (PAPER_ENGINE_PRESCREEN_ENABLED=false) restores per-cycle
+    // scan behavior but never bypasses the budget gate.
+    const gate = config.engine.preScreenEnabled === false ? null : (dependencies.gate ?? createMarketGate({
+      store: createFingerprintStore(resolve(config.engine.fingerprintFile)),
+      limits: { entryMinSpacingMs: config.engine.entryMinSpacingMs },
+    }));
+    const engine = createTradingEngine({
+      session,
+      marketData: tracingMarketData,
+      trader,
+      gate,
+      purpose: config.engine.callPurpose,
+      paused: () => opsControl.isPaused(),
+      maxSnapshotAgeMs: config.engine.snapshotMaxAgeMs,
+      fees: { entryRate: 0, exitRate: 0 },
+      budget: {
+        maxCallsPerHour: config.engine.maxCallsPerHour,
+        maxCallsPerDay: config.engine.maxCallsPerDay,
+        maxCostPerDay: config.engine.maxCostPerDay,
+        testMaxCallsPerDay: config.engine.testMaxCallsPerDay,
+        opsMaxCallsPerDay: config.engine.opsMaxCallsPerDay,
+        maxEntryCallsPerDay: config.engine.maxEntryCallsPerDay,
+      },
+      logger,
+      now: dependencies.now,
+      sleep: dependencies.sleep,
+      random: dependencies.random,
+      beforeCycle: refreshKillSwitch,
+      beforeSubmit: refreshKillSwitch,
+      // Goal 1: a durable per-cycle heartbeat for ops:status. The engine
+      // swallows observer errors by design — status must never break trading.
+      afterCycle: async (result) => {
+        const account = await session.getAccountState().catch(() => null);
+        // Working-order count via a bounded private read: a stall here must
+        // never hold the trading loop (10s cap, failure ⇒ null, not hang).
+        let workingOrders = null;
+        let orderTimer;
+        try {
+          const orders = await Promise.race([
+            client.getOpenOrders(SCOPE),
+            new Promise((_, reject) => { orderTimer = setTimeout(() => reject(new Error('heartbeat order read timeout')), 10_000); }),
+          ]);
+          workingOrders = (orders?.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus)).map((order) => ({ symbol: order.symbol, status: order.orderStatus, qty: order.qty }));
+        } catch {
+          workingOrders = null;
+        } finally {
+          clearTimeout(orderTimer);
+        }
+        await opsControl.heartbeat({
+          pid: process.pid,
+          startedAt,
+          lastCycleAt: new Date().toISOString(),
+          lastCycleStatus: result?.status ?? null,
+          entryStatus: result?.entry?.status ?? null,
+          universe: scannedUniverse,
+          positions: (account?.positions ?? []).map((position) => ({ symbol: position.symbol, side: position.side, quantity: position.quantity, entryPrice: position.entryPrice, stopLoss: position.stopLoss ?? null, takeProfit: position.takeProfit ?? null })),
+          workingOrders,
+          equity: account?.equityUsd ?? null,
+          trader: traderSource.name,
+          virtualEquityUsd: 300,
+        });
+      },
+    });
     await engine.recover();
-    logger.info('demo loop started', { host: client.baseUrl, symbol: DEMO_SYMBOL, trader: traderSource.name, virtualEquityUsd: 300 });
+    logger.info('demo loop started', { host: client.baseUrl, topN: config.engine.topN, trader: traderSource.name, purpose: config.engine.callPurpose, gate: gate !== null, virtualEquityUsd: 300 });
     await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });
     return engine;
   } finally {

@@ -64,7 +64,11 @@ test('PAPER crash smoke: SIGKILL recovery keeps protection, dedupe, budget and k
 
   assert.equal(afterRestart.restored, true, 'a new OS process restored state from disk');
   assert.equal(afterRestart.recovery.entries, 1, 'journal replay restored the entry-dedupe key');
-  assert.deepEqual(afterRestart.recovery.budget, { hourlyCalls: 1, dailyCalls: 1, dailyCost: 1 });
+  assert.equal(afterRestart.recovery.budget.hourlyCalls, 1, 'journal replay restores purpose lanes without inflating any counter');
+  assert.equal(afterRestart.recovery.budget.dailyCalls, 1);
+  assert.equal(afterRestart.recovery.budget.dailyCost, 1);
+  assert.equal(afterRestart.recovery.budget.opsCalls, 1, 'an unlabeled legacy call replays into the ops lane');
+  assert.equal(afterRestart.recovery.budget.testCalls, 0);
   assert.equal(afterRestart.killSwitch.engaged, true, 'the restart honored the on-disk kill switch');
   assert.equal(afterRestart.positions.length, 1, 'recovery did not flatten or duplicate the mid-position trade');
   assert.ok(afterRestart.positions[0].stopLoss >= 100, 'the first restart cycle actively refreshed fee-aware protection');

@@ -43,14 +43,20 @@ test('GATE M2: recovery refuses a truncated journal tail and PAPER startup refus
 
 test('GATE M2: duplicate AI_DECISION_CALL decision identities count once during replay', () => {
   const event = { eventType: JOURNAL_EVENT.AI_DECISION_CALL, timestamp: new Date(NOW).toISOString(), metadata: { decision_id: 'dec_once', cost: { spent: true, input: 2, output: 3 } } };
-  assert.deepEqual(replayEngineBudget([event, structuredClone(event)], NOW), { hourlyCalls: 1, dailyCalls: 1, dailyCost: 5 });
+  const budget = replayEngineBudget([event, structuredClone(event)], NOW);
+  // Demo-ops v1 added per-purpose lanes; the dedupe contract is asserted on the
+  // historical aggregate fields, which must not inflate.
+  assert.equal(budget.hourlyCalls, 1);
+  assert.equal(budget.dailyCalls, 1);
+  assert.equal(budget.dailyCost, 5);
 });
 
 test('ENGINE BUDGET: hourly window slides and daily counter resets at UTC midnight without restart', () => {
   const event = { eventType: JOURNAL_EVENT.AI_DECISION_CALL, timestamp: '2026-01-01T23:30:00.000Z', metadata: { decision_id: 'windowed', cost: { spent: true, input: 2, output: 3 } } };
-  assert.deepEqual(replayEngineBudget([event], Date.parse('2026-01-01T23:45:00.000Z')), { hourlyCalls: 1, dailyCalls: 1, dailyCost: 5 });
-  assert.deepEqual(replayEngineBudget([event], Date.parse('2026-01-02T00:01:00.000Z')), { hourlyCalls: 1, dailyCalls: 0, dailyCost: 0 });
-  assert.deepEqual(replayEngineBudget([event], Date.parse('2026-01-02T00:31:00.000Z')), { hourlyCalls: 0, dailyCalls: 0, dailyCost: 0 });
+  const fields = (at) => { const b = replayEngineBudget([event], at); return { hourlyCalls: b.hourlyCalls, dailyCalls: b.dailyCalls, dailyCost: b.dailyCost }; };
+  assert.deepEqual(fields(Date.parse('2026-01-01T23:45:00.000Z')), { hourlyCalls: 1, dailyCalls: 1, dailyCost: 5 });
+  assert.deepEqual(fields(Date.parse('2026-01-02T00:01:00.000Z')), { hourlyCalls: 1, dailyCalls: 0, dailyCost: 0 });
+  assert.deepEqual(fields(Date.parse('2026-01-02T00:31:00.000Z')), { hourlyCalls: 0, dailyCalls: 0, dailyCost: 0 });
 });
 
 test('GATE M3: failed protection, reduction and close stay pending and retry after an explicit refusal', async () => {

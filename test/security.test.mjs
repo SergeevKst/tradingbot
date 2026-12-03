@@ -577,6 +577,12 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     // boundary checks below are what hold that.
     'src/ai/engine-budget.mjs',
     'src/ai/indicators.mjs',
+    // Demo-ops v1: the deterministic event gate (pre-screen + fingerprint skip)
+    // and the file-backed ops control surface. Neither can place orders: the
+    // gate is pure + one storage-layer file; ops/control only touches control
+    // files and the read-only status assembly.
+    'src/ai/market-gate.mjs',
+    'src/ops/control.mjs',
     'src/ai/scripted-trader.mjs',
     'src/ai/trade-plan.mjs',
     'src/ai/trader-contract.mjs',
