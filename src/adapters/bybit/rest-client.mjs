@@ -66,7 +66,49 @@ export function createBybitRestClient(options = {}) {
         headers: { accept: 'application/json' },
         signal: controller.signal,
       });
+      if (response.status === 429) {
+        throw new RateLimitError(`Bybit rate limit reached on ${path}`, { details: { path, status: 429 } });
+      }
+      if (!response.ok) {
+        if (response.status >= 500) {
+          throw new NetworkError(`Bybit market data HTTP ${response.status} on ${path}`, {
+            details: { path, status: response.status },
+          });
+        }
+        throw new DataError(`Bybit market data request rejected with HTTP ${response.status} on ${path}`, {
+          details: { path, status: response.status },
+        });
+      }
+
+      // Keep the abort timer active until the response body is consumed. Fetch
+      // resolves as soon as headers arrive; clearing it earlier left a stalled
+      // JSON body unbounded and could freeze an entire DEMO iteration.
+      let payload;
+      try {
+        payload = await response.json();
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new NetworkError(`Bybit market data request timed out on ${path}`, { details: { path }, cause: error });
+        }
+        throw new DataError(`Bybit market data returned malformed JSON on ${path}`, { details: { path }, cause: error });
+      }
+
+      if (payload === null || typeof payload !== 'object') {
+        throw new DataError(`Bybit market data returned a non-object payload on ${path}`, { details: { path } });
+      }
+      if (payload.retCode !== 0) {
+        const retCode = payload.retCode;
+        if (RATE_LIMIT_RET_CODES.includes(retCode)) {
+          throw new RateLimitError(`Bybit rate limit reached on ${path}`, { details: { path, retCode } });
+        }
+        // retMsg is intentionally not echoed: exchange prose can contain arbitrary
+        // text, and the stable retCode is what callers branch on.
+        throw new DataError(`Bybit market data error retCode=${retCode} on ${path}`, { details: { path, retCode } });
+      }
+
+      return payload.result ?? {};
     } catch (error) {
+      if (error instanceof DataError || error instanceof RateLimitError || error instanceof NetworkError) throw error;
       throw new NetworkError(`Bybit market data request failed on ${path}: ${describeTransport(error)}`, {
         details: { path },
         cause: error,
@@ -74,42 +116,6 @@ export function createBybitRestClient(options = {}) {
     } finally {
       clearTimeout(timer);
     }
-
-    if (response.status === 429) {
-      throw new RateLimitError(`Bybit rate limit reached on ${path}`, { details: { path, status: 429 } });
-    }
-    if (!response.ok) {
-      if (response.status >= 500) {
-        throw new NetworkError(`Bybit market data HTTP ${response.status} on ${path}`, {
-          details: { path, status: response.status },
-        });
-      }
-      throw new DataError(`Bybit market data request rejected with HTTP ${response.status} on ${path}`, {
-        details: { path, status: response.status },
-      });
-    }
-
-    let payload;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      throw new DataError(`Bybit market data returned malformed JSON on ${path}`, { details: { path }, cause: error });
-    }
-
-    if (payload === null || typeof payload !== 'object') {
-      throw new DataError(`Bybit market data returned a non-object payload on ${path}`, { details: { path } });
-    }
-    if (payload.retCode !== 0) {
-      const retCode = payload.retCode;
-      if (RATE_LIMIT_RET_CODES.includes(retCode)) {
-        throw new RateLimitError(`Bybit rate limit reached on ${path}`, { details: { path, retCode } });
-      }
-      // retMsg is intentionally not echoed: exchange prose can contain arbitrary
-      // text, and the stable retCode is what callers branch on.
-      throw new DataError(`Bybit market data error retCode=${retCode} on ${path}`, { details: { path, retCode } });
-    }
-
-    return payload.result ?? {};
   }
 
   /**

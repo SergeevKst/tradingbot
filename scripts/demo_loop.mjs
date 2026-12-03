@@ -16,11 +16,27 @@ import { loadTraderProviderConfig } from '../src/config/codex.mjs';
 import { createTraderDecisionServiceFromConfig } from '../src/ai/trader-decision-service.mjs';
 import { createLogger } from '../src/util/logger.mjs';
 
-async function snapshots(adapter, candleLimit) {
-  const base = await adapter.getSnapshot(DEMO_SYMBOL, { includeCandles: false });
+export const DEMO_MARKET_STEP_TIMEOUT_MS = 75_000;
+
+async function bounded(step, operation) {
+  let timer;
+  try {
+    return await Promise.race([
+      operation(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`DEMO iteration timed out at ${step} after ${DEMO_MARKET_STEP_TIMEOUT_MS} ms`)), DEMO_MARKET_STEP_TIMEOUT_MS); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function snapshots(adapter, candleLimit, trace) {
+  trace('market_data_fetch_start');
+  const base = await bounded('market-data snapshot', () => adapter.getSnapshot(DEMO_SYMBOL, { includeCandles: false }));
   const frames = ['1', '3', '5', '15', '60', '240'];
-  const sets = await Promise.all(frames.map(async (frame) => [frame, await adapter.getCandles(DEMO_SYMBOL, frame, candleLimit)]));
+  const sets = await bounded('market-data candles', () => Promise.all(frames.map(async (frame) => [frame, await adapter.getCandles(DEMO_SYMBOL, frame, candleLimit)])));
   if (sets.some(([, candles]) => !Array.isArray(candles) || candles.length === 0)) throw new Error('DEMO loop refuses incomplete BTCUSDT multi-timeframe data.');
+  trace('market_data_fetch_end');
   return [{ ...base, candlesByTimeframe: Object.freeze(Object.fromEntries(sets)), candleTimeframe: '1', candles: sets[0][1] }];
 }
 
@@ -41,6 +57,7 @@ export async function runDemoLoop(dependencies = {}) {
   if (config.tradingMode !== 'DEMO') throw new Error('demo:loop requires TRADING_MODE=DEMO; no PAPER, TESTNET, or LIVE fallback exists.');
   const credentials = dependencies.credentials ?? loadDemoCredentials();
   const logger = dependencies.logger ?? createLogger('DEMO_LOOP');
+  const trace = (step, fields = {}) => logger.info('demo iteration trace', { timestamp: new Date().toISOString(), step, ...fields });
   const stateFile = `${config.paper.stateFile}.demo`;
   const journalFile = `${config.paper.journalFile}.demo`;
   const releaseLock = await (dependencies.acquireLock ?? acquireLock)(`${stateFile}.lock`);
@@ -59,7 +76,7 @@ export async function runDemoLoop(dependencies = {}) {
     if (!providerConfig.enabled) throw new Error('demo:loop requires AI_TRADER_ENABLED=true; refusing a disabled Trader.');
     const trader = (dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig)({ config: providerConfig, transport: (dependencies.createCodexCliTransport ?? createCodexCliTransport)({ command: providerConfig.command, timeoutMs: providerConfig.timeoutMs, maxCallsPerHour: providerConfig.maxCallsPerHour, env: providerConfig.childEnv, logger }), journal: session.journal, logger });
     const publicAdapter = dependencies.publicAdapter ?? createRestMarketDataAdapter({ baseUrl: config.bybitBaseUrl, category: 'linear', timeoutMs: config.paper.market.requestTimeoutMs });
-    const engine = createTradingEngine({ session, marketData: { getSnapshots: () => snapshots(publicAdapter, config.paper.market.defaultCandleLimit) }, trader, maxSnapshotAgeMs: config.engine.snapshotMaxAgeMs, fees: { entryRate: 0, exitRate: 0 }, budget: { maxCallsPerHour: config.engine.maxCallsPerHour, maxCallsPerDay: config.engine.maxCallsPerDay, maxCostPerDay: config.engine.maxCostPerDay }, logger });
+    const engine = createTradingEngine({ session, marketData: { getSnapshots: () => snapshots(publicAdapter, config.paper.market.defaultCandleLimit, trace) }, trader, maxSnapshotAgeMs: config.engine.snapshotMaxAgeMs, fees: { entryRate: 0, exitRate: 0 }, budget: { maxCallsPerHour: config.engine.maxCallsPerHour, maxCallsPerDay: config.engine.maxCallsPerDay, maxCostPerDay: config.engine.maxCostPerDay }, logger });
     await engine.recover();
     logger.info('demo loop started', { host: client.baseUrl, symbol: DEMO_SYMBOL, trader: `codex:${providerConfig.model}`, virtualEquityUsd: 300 });
     await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });

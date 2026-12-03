@@ -409,11 +409,12 @@ export function createTraderDecisionService(options) {
         issues,
         spent,
       });
-      await writeJournal(TRADER_DECISION_EVENT.CALL, { symbol, reason: status, metadata: telemetry });
+      const artifact = Object.freeze({ request: sentPrompt, response: responseText });
+      await writeJournal(TRADER_DECISION_EVENT.CALL, { symbol, reason: status, metadata: { ...telemetry, artifact } });
       await writeJournal(TRADER_DECISION_EVENT.REJECTED, {
         symbol,
         reason: status,
-        metadata: { ...telemetry, issues: telemetry.issues },
+        metadata: { ...telemetry, artifact, issues: telemetry.issues },
       });
       logger.warn('trader decision rejected', {
         status,
@@ -612,7 +613,8 @@ export function createTraderDecisionService(options) {
       issues: [],
       spent: true,
     });
-    await writeJournal(TRADER_DECISION_EVENT.CALL, { symbol: decision.symbol, reason: 'OK', metadata: telemetry });
+    const artifact = Object.freeze({ request: promptText, response: responseText });
+    await writeJournal(TRADER_DECISION_EVENT.CALL, { symbol: decision.symbol, reason: 'OK', metadata: { ...telemetry, artifact } });
     await writeJournal(TRADER_DECISION_EVENT.ACCEPTED, {
       symbol: decision.symbol,
       reason: decision.action,
@@ -622,6 +624,7 @@ export function createTraderDecisionService(options) {
         confidence: decision.confidence,
         snapshot_id: snapshotId,
         schema_version: TRADER_SCHEMA_VERSION,
+        artifact,
       },
     });
 
