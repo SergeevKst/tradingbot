@@ -4,6 +4,21 @@ import { JOURNAL_EVENT } from '../state/journal.mjs';
 function finite(value) { return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0; }
 
 /**
+ * The configured daily cost ceiling is an assemble-time estimated-token
+ * envelope (the owner-approved Demo v1.3 value is 160,000), not a proxy for
+ * opaque Codex harness/context tokens. New telemetry keeps those real provider
+ * values separately as `actual_*` for audit, while budget admission consumes
+ * the explicit `estimate_*` pair. Legacy records predate the split and retain
+ * their historical input/output accounting.
+ */
+function accountingCost(cost) {
+  if (Number.isFinite(cost?.estimate_input) || Number.isFinite(cost?.estimate_output)) {
+    return finite(cost.estimate_input) + finite(cost.estimate_output);
+  }
+  return finite(cost?.input) + finite(cost?.output);
+}
+
+/**
  * Purpose routing (Demo-ops v1, AC7 owner correction 2026-12-03): total daily
  * AI spend never increases. The global caps (`maxCallsPerDay`, `maxCostPerDay`)
  * stay hard caps across test+ops combined; purposes are separated WITHIN that
@@ -48,7 +63,7 @@ export function replayEngineBudget(events, now = Date.now()) {
     }
     attempts.push({
       at,
-      cost: finite(cost.input) + finite(cost.output),
+      cost: accountingCost(cost),
       purpose: normalizeCallPurpose(event?.metadata?.purpose),
       kind: normalizeCallKind(event?.metadata?.call_kind),
     });

@@ -23,6 +23,22 @@ test('ENGINE BUDGET: journal replay carries spent calls across restart and exclu
   assert.equal(budgetRefusal(budget, { maxCallsPerHour: 2, maxCallsPerDay: 3, maxCostPerDay: 25 }), 'DAILY_COST_CAP');
 });
 
+test('BUDGET v1.3: provider actual telemetry is audited but cannot shrink the approved estimated-token envelope', () => {
+  const budget = replayEngineBudget([
+    call(NOW - 1_000, {
+      spent: true,
+      input: 18_000,
+      output: 300,
+      estimate_input: 1_400,
+      estimate_output: 80,
+      actual_input: 18_000,
+      actual_output: 300,
+    }),
+  ], NOW);
+  assert.equal(budget.dailyCost, 1_480, 'admission uses the documented estimated-token envelope');
+  assert.equal(budgetRefusal(budget, { maxCostPerDay: 1_480 }), 'DAILY_COST_CAP');
+});
+
 test('AC7: unlabeled spent calls count as ops; a test record needs an explicit purpose', () => {
   assert.equal(normalizeCallPurpose(undefined), CALL_PURPOSE.OPS);
   assert.equal(normalizeCallPurpose('ops'), CALL_PURPOSE.OPS);
