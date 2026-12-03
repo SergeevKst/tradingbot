@@ -388,10 +388,10 @@ test('TRADER CONTRACT: the Codex output projection requires every property', () 
   );
   assert.equal(CODEX_TRADER_DECISION_OUTPUT_SCHEMA.additionalProperties, false);
   assert.deepEqual(CODEX_TRADER_DECISION_OUTPUT_SCHEMA.properties.schema_version.enum, [TRADER_SCHEMA_VERSION]);
-  for (const conditionSchema of CODEX_TRADER_DECISION_OUTPUT_SCHEMA.properties.invalidation_conditions.items.oneOf) {
-    assert.equal(conditionSchema.additionalProperties, false);
-    assert.deepEqual(Object.keys(conditionSchema.properties).sort(), [...conditionSchema.required].sort());
-  }
+  const conditionSchema = CODEX_TRADER_DECISION_OUTPUT_SCHEMA.properties.invalidation_conditions.items;
+  assert.equal(conditionSchema.additionalProperties, false);
+  assert.deepEqual(Object.keys(conditionSchema.properties).sort(), [...conditionSchema.required].sort());
+  assert.equal('oneOf' in conditionSchema, false);
 });
 
 test('TRADER CONTRACT: a symbol must be an instrument id, not free text', () => {

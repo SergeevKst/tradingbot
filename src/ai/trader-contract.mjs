@@ -173,17 +173,26 @@ export const TRADE_PLAN_FIELDS = Object.freeze(['breakeven', 'trailing', 'partia
 const ENTRY_ACTIONS = Object.freeze([TRADER_ACTION.ENTER_LONG, TRADER_ACTION.ENTER_SHORT]);
 
 /**
- * Strict structured-output projection for a condition. Each variant closes and
- * requires exactly the keys its runtime validator accepts.
+ * Strict structured-output projection for a condition. Codex strict schemas do
+ * not permit `oneOf`, so every condition uses this closed, nullable superset;
+ * the runtime validator still enforces the fields selected by `kind`.
  */
+const CODEX_CONDITION_OUTPUT_FIELDS = Object.freeze(['kind', 'price', 'direction', 'r_multiple', 'minutes', 'indicator', 'operator', 'value', 'expected']);
 const CODEX_CONDITION_OUTPUT_SCHEMA = Object.freeze({
-  oneOf: [
-    { type: 'object', additionalProperties: false, required: ['kind', 'price', 'direction'], properties: { kind: { const: CONDITION_KIND.PRICE_LEVEL_CROSS }, price: { type: 'number', exclusiveMinimum: 0 }, direction: { type: 'string', enum: [PRICE_DIRECTION.ABOVE, PRICE_DIRECTION.BELOW] } } },
-    { type: 'object', additionalProperties: false, required: ['kind', 'r_multiple', 'direction'], properties: { kind: { const: CONDITION_KIND.PRICE_MOVE_R }, r_multiple: { type: 'number', minimum: 0, maximum: TRADER_CONTRACT_LIMITS.maxTriggerR }, direction: { type: 'string', enum: [PRICE_DIRECTION.ADVERSE, PRICE_DIRECTION.FAVOURABLE] } } },
-    { type: 'object', additionalProperties: false, required: ['kind', 'minutes'], properties: { kind: { const: CONDITION_KIND.HOLDING_TIME }, minutes: { type: 'integer', minimum: 1, maximum: 60 * 24 * 30 } } },
-    { type: 'object', additionalProperties: false, required: ['kind', 'indicator', 'operator', 'value'], properties: { kind: { const: CONDITION_KIND.INDICATOR_THRESHOLD }, indicator: { type: 'string', enum: [...CONDITION_INDICATORS] }, operator: { type: 'string', enum: [...CONDITION_OPERATORS] }, value: { type: 'number' } } },
-    { type: 'object', additionalProperties: false, required: ['kind', 'expected'], properties: { kind: { const: CONDITION_KIND.FUNDING_SIGN }, expected: { type: 'string', enum: [...FUNDING_SIGNS] } } },
-  ],
+  type: 'object',
+  additionalProperties: false,
+  required: [...CODEX_CONDITION_OUTPUT_FIELDS],
+  properties: {
+    kind: { type: 'string', enum: [...CONDITION_KINDS] },
+    price: { type: ['number', 'null'], exclusiveMinimum: 0 },
+    direction: { type: ['string', 'null'], enum: [...PRICE_DIRECTIONS, null] },
+    r_multiple: { type: ['number', 'null'], minimum: 0, maximum: TRADER_CONTRACT_LIMITS.maxTriggerR },
+    minutes: { type: ['integer', 'null'], minimum: 1, maximum: 60 * 24 * 30 },
+    indicator: { type: ['string', 'null'], enum: [...CONDITION_INDICATORS, null] },
+    operator: { type: ['string', 'null'], enum: [...CONDITION_OPERATORS, null] },
+    value: { type: ['number', 'null'] },
+    expected: { type: ['string', 'null'], enum: [...FUNDING_SIGNS, null] },
+  },
 });
 
 /**
@@ -494,7 +503,12 @@ export function validateCondition(raw, path, issues = []) {
   }
 
   const pick = (allowed) => {
-    rejectUnknownKeys(input, ['kind', ...allowed], path, issues);
+    // The Codex strict-output projection requires a flat shape because it
+    // rejects oneOf. Irrelevant fields must therefore be present as null; they
+    // remain rejected when populated, and normalised output keeps only fields
+    // that the selected kind actually uses.
+    const nullableIrrelevant = CODEX_CONDITION_OUTPUT_FIELDS.filter((field) => field !== 'kind' && !allowed.includes(field) && input[field] === null);
+    rejectUnknownKeys(input, ['kind', ...allowed, ...nullableIrrelevant], path, issues);
     return allowed;
   };
 
