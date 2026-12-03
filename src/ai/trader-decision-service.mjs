@@ -154,6 +154,13 @@ export function buildTelemetryRecord(input) {
   const measuredInput = typeof usage?.inputTokens === 'number' && usage.inputTokens > 0 ? usage.inputTokens : null;
   const measuredOutput = typeof usage?.outputTokens === 'number' && usage.outputTokens > 0 ? usage.outputTokens : null;
   const estimated = measuredInput === null || measuredOutput === null;
+  // v1.3 (owner condition 1): BOTH numbers are journaled per genuine call —
+  // the assemble-time byte heuristic (`estimate_*`) and the provider-reported
+  // real consumption (`actual_*`, null when the provider exposed none). The
+  // accounting fields `input`/`output` keep their historical meaning (measured
+  // when available, estimate otherwise) so budget replay stays stable.
+  const estimateInput = estimateTokens(input.promptText);
+  const estimateOutput = estimateTokens(input.responseText ?? '');
   return Object.freeze({
     provider: input.provider,
     model: input.model,
@@ -165,10 +172,14 @@ export function buildTelemetryRecord(input) {
     wall_time_ms: input.wallTimeMs,
     transport_duration_ms: input.transportDurationMs,
     cost: Object.freeze({
-      input: measuredInput ?? estimateTokens(input.promptText),
-      output: measuredOutput ?? estimateTokens(input.responseText ?? ''),
+      input: measuredInput ?? estimateInput,
+      output: measuredOutput ?? estimateOutput,
       unit: 'tokens',
       estimated,
+      estimate_input: estimateInput,
+      estimate_output: estimateOutput,
+      actual_input: measuredInput,
+      actual_output: measuredOutput,
       // True only when the provider was actually invoked. A locally refused
       // attempt (context/prompt over budget, budget exhausted) costs nothing,
       // and the record must not look like a spent call in a cost analysis.
@@ -177,6 +188,10 @@ export function buildTelemetryRecord(input) {
     status: input.status,
     decision_id: input.decisionId,
     issues: Object.freeze([...(input.issues ?? [])].slice(0, 5)),
+    // AC7 purpose routing: which accounting lane consumed this call, and
+    // whether it was entry analysis or position service (goal 5 reserve).
+    purpose: input.purpose === 'test' ? 'test' : 'ops',
+    call_kind: input.callKind === 'service' ? 'service' : 'entry',
   });
 }
 
@@ -259,6 +274,9 @@ export function createTraderDecisionService(options) {
   }
   const clock = typeof options.clock === 'function' ? options.clock : () => Date.now();
   const logger = options.logger ?? silentLogger;
+  // AC7: the deployment purpose lane this service stamps on every telemetry
+  // record. Default 'ops'; verification harnesses construct with 'test'.
+  const callPurpose = options.callPurpose === 'test' ? 'test' : 'ops';
 
   /** In-memory sequence, only used to make decision ids unique within a run. */
   let sequence = 0;
@@ -356,6 +374,9 @@ export function createTraderDecisionService(options) {
     const contextBytes = Buffer.byteLength(JSON.stringify(context), 'utf8');
     const startedAt = Number(clock());
     sequence += 1;
+    // Goal 5: a position-bearing decision services an open position; anything
+    // else is entry analysis. The budget gate treats these lanes differently.
+    const callKind = request.position != null ? 'service' : 'entry';
 
     /**
      * Finish an attempt that produced no decision.
@@ -408,6 +429,8 @@ export function createTraderDecisionService(options) {
         decisionId: null,
         issues,
         spent,
+        purpose: callPurpose,
+        callKind,
       });
       const artifact = Object.freeze({ request: sentPrompt, response: responseText });
       await writeJournal(TRADER_DECISION_EVENT.CALL, { symbol, reason: status, metadata: { ...telemetry, artifact } });
@@ -612,6 +635,8 @@ export function createTraderDecisionService(options) {
       decisionId,
       issues: [],
       spent: true,
+      purpose: callPurpose,
+      callKind,
     });
     const artifact = Object.freeze({ request: promptText, response: responseText });
     await writeJournal(TRADER_DECISION_EVENT.CALL, { symbol: decision.symbol, reason: 'OK', metadata: { ...telemetry, artifact } });
@@ -695,6 +720,7 @@ export function createTraderDecisionServiceFromConfig(options) {
     logger: options.logger,
     skills: options.skills,
     reasoningEffort: options.reasoningEffort ?? null,
+    callPurpose: options.callPurpose ?? config.callPurpose,
     // The two budgets the config advertises, enforced rather than merely parsed.
     maxContextBytes: config.contextMaxBytes,
     maxCallsPerHour: config.maxCallsPerHour,
