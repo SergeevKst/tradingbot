@@ -187,6 +187,21 @@ export async function runDemoLoop(dependencies = {}) {
       // swallows observer errors by design — status must never break trading.
       afterCycle: async (result) => {
         const account = await session.getAccountState().catch(() => null);
+        // Working-order count via a bounded private read: a stall here must
+        // never hold the trading loop (10s cap, failure ⇒ null, not hang).
+        let workingOrders = null;
+        let orderTimer;
+        try {
+          const orders = await Promise.race([
+            client.getOpenOrders(SCOPE),
+            new Promise((_, reject) => { orderTimer = setTimeout(() => reject(new Error('heartbeat order read timeout')), 10_000); }),
+          ]);
+          workingOrders = (orders?.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus)).map((order) => ({ symbol: order.symbol, status: order.orderStatus, qty: order.qty }));
+        } catch {
+          workingOrders = null;
+        } finally {
+          clearTimeout(orderTimer);
+        }
         await opsControl.heartbeat({
           pid: process.pid,
           startedAt,
@@ -195,6 +210,7 @@ export async function runDemoLoop(dependencies = {}) {
           entryStatus: result?.entry?.status ?? null,
           universe: scannedUniverse,
           positions: (account?.positions ?? []).map((position) => ({ symbol: position.symbol, side: position.side, quantity: position.quantity, entryPrice: position.entryPrice, stopLoss: position.stopLoss ?? null, takeProfit: position.takeProfit ?? null })),
+          workingOrders,
           equity: account?.equityUsd ?? null,
           trader: traderSource.name,
           virtualEquityUsd: 300,
