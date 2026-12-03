@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { loadDemoConfig, DEMO_REST_BASE_URL } from '../src/config/demo.mjs';
 import { createBybitDemoRestClient } from '../src/demo/rest-client.mjs';
 import { createDemoExecutionAdapter } from '../src/execution/demo-adapter.mjs';
+import { NetworkError } from '../src/errors/taxonomy.mjs';
 
 test('DEMO config requires explicit flag and rejects every non-demo Bybit host', () => {
   assert.throws(() => loadDemoConfig({ BYBIT_DEMO_API_KEY: 'k', BYBIT_DEMO_API_SECRET: 's' }));
@@ -18,6 +19,11 @@ test('DEMO client selects official host and maps protection API with mocked fetc
   await client.setTradingStop({ symbol: 'BTCUSDT', positionIdx: 0, tpslMode: 'Full', stopLoss: '90', takeProfit: '110' });
   assert.equal(calls[0].url, `${DEMO_REST_BASE_URL}/v5/position/trading-stop`);
   assert.deepEqual(JSON.parse(calls[0].init.body), { category: 'linear', symbol: 'BTCUSDT', positionIdx: 0, tpslMode: 'Full', stopLoss: '90', takeProfit: '110' });
+});
+
+test('DEMO private REST aborts a response body stall with the named endpoint', async () => {
+  const client = createBybitDemoRestClient({ demo: true, baseUrl: DEMO_REST_BASE_URL, apiKey: 'k', apiSecret: 's', now: () => 1, timeoutMs: 20, fetchImpl: async (_url, init) => ({ ok: true, status: 200, json: async () => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })) }) });
+  await assert.rejects(() => client.getPositions({ symbol: 'BTCUSDT' }), (error) => error instanceof NetworkError && error.message.includes('/v5/position/list'));
 });
 
 test('DEMO adapter attaches exchange-side SL/TP and rejects budget/live-like inputs', async () => {

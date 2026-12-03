@@ -15,6 +15,7 @@ import { createCodexCliTransport } from '../src/providers/codex/codex-cli-transp
 import { loadTraderProviderConfig } from '../src/config/codex.mjs';
 import { createTraderDecisionServiceFromConfig } from '../src/ai/trader-decision-service.mjs';
 import { createLogger } from '../src/util/logger.mjs';
+import { NetworkError } from '../src/errors/taxonomy.mjs';
 
 export const DEMO_MARKET_STEP_TIMEOUT_MS = 75_000;
 
@@ -23,7 +24,7 @@ async function bounded(step, operation) {
   try {
     return await Promise.race([
       operation(),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`DEMO iteration timed out at ${step} after ${DEMO_MARKET_STEP_TIMEOUT_MS} ms`)), DEMO_MARKET_STEP_TIMEOUT_MS); }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new NetworkError(`DEMO iteration timed out at ${step} after ${DEMO_MARKET_STEP_TIMEOUT_MS} ms`, { details: { step } })), DEMO_MARKET_STEP_TIMEOUT_MS); }),
     ]);
   } finally {
     clearTimeout(timer);
@@ -64,9 +65,9 @@ export async function runDemoLoop(dependencies = {}) {
   try {
     const client = dependencies.client ?? createBybitDemoRestClient({ demo: true, baseUrl: config.bybitBaseUrl, apiKey: credentials.apiKey, apiSecret: credentials.apiSecret, category: 'linear' });
     if (client.baseUrl !== 'https://api-demo.bybit.com') throw new Error('DEMO loop refuses a non-Demo REST endpoint.');
-    await client.getServerTime();
-    const accountProvider = async () => ({ positions: (await client.getPositions({ symbol: DEMO_SYMBOL })).list ?? [] });
-    const [positions, orders] = await Promise.all([client.getPositions({ symbol: DEMO_SYMBOL }), client.getOpenOrders({ symbol: DEMO_SYMBOL })]);
+    await bounded('startup server-time', () => client.getServerTime());
+    const accountProvider = async () => ({ positions: (await bounded('account position reconciliation', () => client.getPositions({ symbol: DEMO_SYMBOL }))).list ?? [] });
+    const [positions, orders] = await bounded('startup reconciliation', () => Promise.all([client.getPositions({ symbol: DEMO_SYMBOL }), client.getOpenOrders({ symbol: DEMO_SYMBOL })]));
     const openPositions = (positions.list ?? []).filter((position) => Number(position.size) > 0);
     const workingOrders = (orders.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus));
     if (workingOrders.length > 0) throw new Error('DEMO startup reconciliation found working orders; refusing a new entry until they are reconciled.');
