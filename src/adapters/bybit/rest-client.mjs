@@ -80,12 +80,17 @@ export function createBybitRestClient(options = {}) {
         });
       }
 
-      // Keep the abort timer active until the response body is consumed. Fetch
-      // resolves as soon as headers arrive; clearing it earlier left a stalled
-      // JSON body unbounded and could freeze an entire DEMO iteration.
+      // Keep the abort timer active through body consumption. Native fetch
+      // aborts its stream reader, but an injected/adapter response may expose a
+      // `json()` method that ignores the signal, so race the body itself too.
       let payload;
       try {
-        payload = await response.json();
+        payload = await Promise.race([
+          response.json(),
+          new Promise((_resolve, reject) => {
+            controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
+          }),
+        ]);
       } catch (error) {
         if (controller.signal.aborted) {
           throw new NetworkError(`Bybit market data request timed out on ${path}`, { details: { path }, cause: error });
