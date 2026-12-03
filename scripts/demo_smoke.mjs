@@ -32,18 +32,18 @@ async function sleep(ms) {
   await new Promise((done) => setTimeout(done, ms));
 }
 
-async function waitForPosition(client) {
+async function waitForPosition(session) {
   for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
-    const position = openPosition(await client.getPositions({ symbol: DEMO_SYMBOL }));
+    const position = await session.getPosition(DEMO_SYMBOL);
     if (position) return position;
     await sleep(POLL_DELAY_MS);
   }
   return null;
 }
 
-async function waitForFlat(client) {
+async function waitForFlat(session) {
   for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
-    if (!openPosition(await client.getPositions({ symbol: DEMO_SYMBOL }))) return true;
+    if (!(await session.getPosition(DEMO_SYMBOL))) return true;
     await sleep(POLL_DELAY_MS);
   }
   return false;
@@ -93,7 +93,7 @@ async function main() {
     });
     if (!entry.ok || !entry.order?.orderId) throw new Error(`Demo entry was not confirmed: ${entry.message ?? 'missing exchange order id'}`);
     line('entry order id', entry.order.orderId);
-    const openedPosition = await waitForPosition(client);
+    const openedPosition = await waitForPosition(session);
     if (!openedPosition) throw new Error('Demo market entry did not produce a position within the reconciliation window.');
     line('entry fill price', String(openedPosition.avgPrice ?? openedPosition.markPrice ?? 'missing'));
 
@@ -117,7 +117,7 @@ async function main() {
     const closed = await session.closePosition({ symbol: DEMO_SYMBOL });
     if (!closed.ok) throw new Error(`Demo full close was not confirmed: ${closed.message}`);
     line('full close order id', closed.order.orderId);
-    if (!(await waitForFlat(client))) throw new Error('Demo full close did not reach FLAT state within the reconciliation window.');
+    if (!(await waitForFlat(session))) throw new Error('Demo full close did not reach FLAT state within the reconciliation window.');
     line('flat confirmation', 'verified');
     printJournalEvents((await journal.read()).events);
     line('result', 'Adapter-driven Demo entry, exchange-verified protection modify, journaled partial/full fills, and FLAT confirmation succeeded.');
@@ -125,7 +125,7 @@ async function main() {
     operationError = error;
   } finally {
     try {
-      if (entrySubmissionAttempted && openPosition(await client.getPositions({ symbol: DEMO_SYMBOL }))) {
+      if (entrySubmissionAttempted && await session.getPosition(DEMO_SYMBOL)) {
         const cleanup = await session.closePosition({ symbol: DEMO_SYMBOL });
         line('cleanup close', cleanup.ok ? 'confirmed' : 'unconfirmed');
       }

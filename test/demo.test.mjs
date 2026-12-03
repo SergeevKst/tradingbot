@@ -1,9 +1,21 @@
 import { strict as assert } from 'node:assert';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { loadDemoConfig, DEMO_REST_BASE_URL } from '../src/config/demo.mjs';
 import { createBybitDemoRestClient } from '../src/demo/rest-client.mjs';
 import { createDemoExecutionAdapter } from '../src/execution/demo-adapter.mjs';
 import { NetworkError } from '../src/errors/taxonomy.mjs';
+
+test('DEMO smoke confirms post-entry position state through the session adapter', async () => {
+  const source = await readFile(new URL('../scripts/demo_smoke.mjs', import.meta.url), 'utf8');
+  assert.match(source, /async function waitForFlat\(session\)/);
+  assert.match(source, /await session\.getPosition\(DEMO_SYMBOL\)/);
+  assert.doesNotMatch(source, /waitForFlat\(client\)/);
+  assert.doesNotMatch(source, /waitForPosition\(client\)/);
+  assert.doesNotMatch(source, /entrySubmissionAttempted && openPosition\(await client\.getPositions/);
+  const postEntrySource = source.slice(source.indexOf('entrySubmissionAttempted = true'));
+  assert.doesNotMatch(postEntrySource, /client\.getPositions\(/);
+});
 
 test('DEMO config requires explicit flag and rejects every non-demo Bybit host', () => {
   assert.throws(() => loadDemoConfig({ BYBIT_DEMO_API_KEY: 'k', BYBIT_DEMO_API_SECRET: 's' }));
