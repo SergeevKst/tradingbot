@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** DEMO-only continuous Trader composition. It never falls back to another host. */
-import { mkdir, open, readFile, rm } from 'node:fs/promises';
+import { access, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../src/config/env.mjs';
@@ -15,6 +16,7 @@ import { createCodexCliTransport } from '../src/providers/codex/codex-cli-transp
 import { loadTraderProviderConfig } from '../src/config/codex.mjs';
 import { createTraderDecisionServiceFromConfig } from '../src/ai/trader-decision-service.mjs';
 import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
+import { createKillSwitch } from '../src/risk/kill-switch.mjs';
 import { createLogger } from '../src/util/logger.mjs';
 import { NetworkError } from '../src/errors/taxonomy.mjs';
 
@@ -29,6 +31,19 @@ export async function createDemoTrader({ config, providerConfig, transport, jour
   if (config.tradingMode !== 'DEMO') throw new Error('DEMO_CONTROLLED_VERDICT_FILE is DEMO-only; refusing non-DEMO execution.');
   const artifact = JSON.parse(await readArtifact(controlledFile, 'utf8'));
   return { trader: createControlledDemoTrader(artifact, journal), name: 'controlled-demo-verdict' };
+}
+
+/** Bind the standard DEMO loop to its explicit file-backed emergency control. */
+export function createDemoKillSwitchRefresh({ session, killSwitchFile, exists = async (file) => {
+  try { await access(file, constants.F_OK); return true; } catch (error) { if (error?.code === 'ENOENT') return false; throw error; }
+} }) {
+  return async () => {
+    const armed = await exists(killSwitchFile);
+    const state = session.killSwitchState();
+    if (armed && !state.engaged) return session.engageKillSwitch('KILL_SWITCH_FILE');
+    if (!armed && state.engaged && state.reason === 'KILL_SWITCH_FILE') return session.disengageKillSwitch();
+    return state;
+  };
 }
 
 async function bounded(step, operation) {
@@ -85,7 +100,9 @@ export async function runDemoLoop(dependencies = {}) {
     if (workingOrders.length > 0) throw new Error('DEMO startup reconciliation found working orders; refusing a new entry until they are reconciled.');
     logger.info('demo startup reconciled', { host: client.baseUrl, symbol: DEMO_SYMBOL, openPositions: openPositions.length, workingOrders: workingOrders.length });
     const journal = createJournal({ filePath: journalFile });
-    const session = await createDemoSession({ adapter: createDemoExecutionAdapter({ demo: true, client, accountProvider, journal }), riskConfig: config.risk, journal, stateFile });
+    const killSwitch = dependencies.killSwitch ?? createKillSwitch();
+    const session = await createDemoSession({ adapter: createDemoExecutionAdapter({ demo: true, client, accountProvider, journal, killSwitch }), riskConfig: config.risk, journal, stateFile, killSwitch });
+    const refreshKillSwitch = createDemoKillSwitchRefresh({ session, killSwitchFile: config.engine.killSwitchFile, exists: dependencies.exists });
     const providerConfig = (dependencies.loadTraderProviderConfig ?? loadTraderProviderConfig)();
     if (!providerConfig.enabled) throw new Error('demo:loop requires AI_TRADER_ENABLED=true; refusing a disabled Trader.');
     const traderSource = await createDemoTrader({
@@ -99,7 +116,7 @@ export async function runDemoLoop(dependencies = {}) {
     });
     const trader = traderSource.trader;
     const publicAdapter = dependencies.publicAdapter ?? createRestMarketDataAdapter({ baseUrl: config.bybitBaseUrl, category: 'linear', timeoutMs: config.paper.market.requestTimeoutMs });
-    const engine = createTradingEngine({ session, marketData: { getSnapshots: () => snapshots(publicAdapter, config.paper.market.defaultCandleLimit, trace) }, trader, maxSnapshotAgeMs: config.engine.snapshotMaxAgeMs, fees: { entryRate: 0, exitRate: 0 }, budget: { maxCallsPerHour: config.engine.maxCallsPerHour, maxCallsPerDay: config.engine.maxCallsPerDay, maxCostPerDay: config.engine.maxCostPerDay }, logger });
+    const engine = createTradingEngine({ session, marketData: { getSnapshots: () => snapshots(publicAdapter, config.paper.market.defaultCandleLimit, trace) }, trader, maxSnapshotAgeMs: config.engine.snapshotMaxAgeMs, fees: { entryRate: 0, exitRate: 0 }, budget: { maxCallsPerHour: config.engine.maxCallsPerHour, maxCallsPerDay: config.engine.maxCallsPerDay, maxCostPerDay: config.engine.maxCostPerDay }, logger, beforeCycle: refreshKillSwitch, beforeSubmit: refreshKillSwitch });
     await engine.recover();
     logger.info('demo loop started', { host: client.baseUrl, symbol: DEMO_SYMBOL, trader: traderSource.name, virtualEquityUsd: 300 });
     await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });

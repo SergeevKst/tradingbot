@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-import { createDemoTrader } from '../scripts/demo_loop.mjs';
+import { createDemoKillSwitchRefresh, createDemoTrader } from '../scripts/demo_loop.mjs';
 import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
 import { topUniverse } from './fixtures/trader-context-snapshot.mjs';
@@ -106,4 +106,22 @@ test('DEMO CONTROLLED VERDICT: genuine mode keeps the model budget gate unchange
   const result = await engine.cycle();
   assert.equal(result.entry.status, 'BUDGET_REFUSED');
   assert.equal(calls, 0);
+});
+
+test('DEMO CONTROLLED VERDICT: the standard loop emergency file explicitly arms and disarms its shared kill switch', async () => {
+  let present = false;
+  const calls = [];
+  const session = {
+    killSwitchState: () => ({ engaged: calls.at(-1) === 'engage', reason: calls.at(-1) === 'engage' ? 'KILL_SWITCH_FILE' : null }),
+    async engageKillSwitch(reason) { calls.push('engage'); return { engaged: true, reason }; },
+    async disengageKillSwitch() { calls.push('disengage'); return { engaged: false, reason: null }; },
+  };
+  const refresh = createDemoKillSwitchRefresh({ session, killSwitchFile: '/controlled/KILL_SWITCH', exists: async () => present });
+  await refresh();
+  present = true;
+  await refresh();
+  await refresh();
+  present = false;
+  await refresh();
+  assert.deepEqual(calls, ['engage', 'disengage']);
 });
