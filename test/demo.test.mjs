@@ -22,7 +22,7 @@ test('DEMO client selects official host and maps protection API with mocked fetc
 
 test('DEMO adapter attaches exchange-side SL/TP and rejects budget/live-like inputs', async () => {
   const calls = []; let positions = []; const client = { demo: true, baseUrl: DEMO_REST_BASE_URL, placeOrder: async (body) => { calls.push(body); positions = [{ symbol: body.symbol, size: body.qty, side: body.side }]; return { orderId: 'd-1' }; }, setTradingStop: async () => ({}) };
-  const accountProvider = async () => ({ positions }); const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider });
+  const accountProvider = async () => ({ positions }); const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider, journal: { record: async () => {} } });
   const proposal = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLossPrice: 90, takeProfitPrice: 120 }; const riskResult = { approved: true, estimatedQuantity: 2 };
   const result = await adapter.openPosition({ proposal, riskResult }); assert.equal(result.ok, true); assert.equal(calls[0].stopLoss, '90'); assert.equal(calls[0].takeProfit, '120'); assert.equal(calls[0].tpslMode, 'Full');
   const denied = await adapter.openPosition({ proposal: { ...proposal, entryPrice: 200 }, riskResult: { approved: true, estimatedQuantity: 2 } }); assert.equal(denied.ok, false); assert.equal(calls.length, 1);
@@ -46,8 +46,10 @@ test('DEMO mock lifecycle: open → protect → modify → partial → full → 
       return { orderId: `d-${order}` };
     },
     async setTradingStop(body) { calls.push({ kind: 'protection', body }); return {}; },
+    async getOpenOrders({ orderId }) { return { list: [{ orderId, orderStatus: 'Filled', cumExecQty: '1', avgPrice: '101' }] }; },
   };
-  const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider: async () => ({ positions: position ? [position] : [] }) });
+  const events = [];
+  const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider: async () => ({ positions: position ? [position] : [] }), journal: { record: async (event) => events.push(event) } });
   const proposal = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLossPrice: 99, takeProfitPrice: 104 };
 
   const opened = await adapter.openPosition({ proposal, riskResult: { approved: true, estimatedQuantity: 2 } });
@@ -68,4 +70,5 @@ test('DEMO mock lifecycle: open → protect → modify → partial → full → 
   assert.equal(closed.ok, true);
   assert.equal(await adapter.getPosition('BTCUSDT'), null);
   assert.equal((await adapter.getOpenPositions()).length, 0, 'lifecycle must finish FLAT');
+  assert.deepEqual(events.map((event) => event.eventType), ['POSITION_PARTIALLY_CLOSED', 'POSITION_CLOSED']);
 });

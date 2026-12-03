@@ -2,14 +2,16 @@ import { ConfigError } from '../config/config-error.mjs';
 import { DEMO_BUDGET_USD, DEMO_REST_BASE_URL, DEMO_SYMBOL } from '../config/demo.mjs';
 import { REASON_CODE } from '../domain/reason-code.mjs';
 import { assertExecutionAdapter } from './execution-adapter.mjs';
+import { createJournalEvent, JOURNAL_EVENT } from '../state/journal.mjs';
 
 const RECONCILE_ATTEMPTS = 3;
 
 export function createDemoExecutionAdapter(options) {
   if (!options || options.demo !== true) throw new ConfigError('DemoExecutionAdapter requires explicit demo=true');
-  const { client, accountProvider } = options;
+  const { client, accountProvider, journal } = options;
   if (!client || client.demo !== true || client.baseUrl !== DEMO_REST_BASE_URL || typeof client.placeOrder !== 'function' || typeof client.setTradingStop !== 'function') throw new ConfigError('DemoExecutionAdapter requires an api-demo.bybit.com Demo client with protection capability');
   if (typeof accountProvider !== 'function') throw new ConfigError('DemoExecutionAdapter requires accountProvider');
+  if (!journal || typeof journal.record !== 'function') throw new ConfigError('DemoExecutionAdapter requires a durable journal');
   const sleep = options.sleep ?? (async () => {});
   const killSwitch = options.killSwitch;
 
@@ -31,6 +33,21 @@ export function createDemoExecutionAdapter(options) {
       if (attempt + 1 < RECONCILE_ATTEMPTS) await sleep(50 * (2 ** attempt));
     }
     return latest;
+  }
+
+  async function confirmedExit({ symbol, side, before, order, after }) {
+    const orderStatus = await client.getOpenOrders({ symbol, orderId: order.orderId });
+    const exchangeOrder = (orderStatus.list ?? []).find((item) => item.orderId === order.orderId) ?? null;
+    if (!exchangeOrder || !['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo reduce outcome is ambiguous; exchange order fill status was not confirmed.', order, position: after };
+    const filledQuantity = Number(exchangeOrder.cumExecQty ?? exchangeOrder.qty);
+    const fillPrice = Number(exchangeOrder.avgPrice ?? after?.avgPrice ?? before.avgPrice);
+    const entryPrice = Number(before.avgPrice);
+    if (!Number.isFinite(filledQuantity) || filledQuantity <= 0 || !Number.isFinite(fillPrice) || !Number.isFinite(entryPrice)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo reduce outcome has no canonical exchange fill price or quantity.', order, position: after };
+    const closed = after === null || Number(after.size) === 0;
+    const pnl = (side === 'LONG' || side === 'Buy' ? fillPrice - entryPrice : entryPrice - fillPrice) * filledQuantity;
+    const event = createJournalEvent({ eventType: closed ? JOURNAL_EVENT.POSITION_CLOSED : JOURNAL_EVENT.POSITION_PARTIALLY_CLOSED, symbol, side: side === 'Buy' ? 'LONG' : side === 'Sell' ? 'SHORT' : side, quantity: filledQuantity, price: fillPrice, pnl, reason: 'EXCHANGE_CONFIRMED_REDUCE', metadata: { orderId: order.orderId, orderStatus: exchangeOrder.orderStatus, entryPrice, positionBefore: Number(before.size), positionAfter: Number(after?.size ?? 0) } });
+    await journal.record(event);
+    return { ok: true, event };
   }
 
   const adapter = {
@@ -58,7 +75,9 @@ export function createDemoExecutionAdapter(options) {
       const order = await client.placeOrder({ symbol, side: side === 'LONG' || side === 'Buy' ? 'Sell' : 'Buy', orderType: 'Market', qty: String(requested), timeInForce: 'IOC', positionIdx: 0, reduceOnly: true });
       const after = await position(symbol, (current) => current === null || Number(current.size) < Number(before.size));
       if (after && Number(after.size) >= Number(before.size)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo reduce was not confirmed by a smaller exchange position.', order };
-      return { ok: true, order, position: after, reducedQuantity: Number(before.size) - Number(after?.size ?? 0) };
+      const confirmation = await confirmedExit({ symbol, side, before, order, after });
+      if (!confirmation.ok) return confirmation;
+      return { ok: true, order, position: after, reducedQuantity: Number(before.size) - Number(after?.size ?? 0), fill: confirmation.event };
     },
     async closePosition({ symbol, quantity, side }) {
       return this.reducePosition({ symbol, quantity, side });

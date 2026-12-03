@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
-import { createDemoSession, deriveDailyRealizedPnlFromJournal } from '../src/session/demo-session-v2.mjs';
+import { createDemoSession, deriveDailyRealizedPnlFromJournal, replayDemoVirtualAccount } from '../src/session/demo-session-v2.mjs';
 
 test('DEMO realized daily PnL is derived from current-day canonical journal fills', () => {
   const now = Date.parse('2026-01-02T12:00:00.000Z');
@@ -12,6 +12,19 @@ test('DEMO realized daily PnL is derived from current-day canonical journal fill
     { eventType: 'POSITION_CLOSED', timestamp: '2026-01-01T23:59:59.000Z', pnl: 8 },
   ];
   assert.equal(deriveDailyRealizedPnlFromJournal(events, now), 1.25);
+});
+
+test('DEMO virtual PnL and high-water mark replay identically after restart from exit-fill journal alone', () => {
+  const timestamp = Date.parse('2026-01-02T12:00:00.000Z');
+  const journal = [
+    { eventType: 'POSITION_PARTIALLY_CLOSED', timestamp: '2026-01-02T01:00:00.000Z', pnl: 4 },
+    { eventType: 'POSITION_CLOSED', timestamp: '2026-01-02T02:00:00.000Z', pnl: -2 },
+    { eventType: 'POSITION_CLOSED', timestamp: '2026-01-02T03:00:00.000Z', pnl: 8 },
+  ];
+  const beforeRestart = replayDemoVirtualAccount(journal, timestamp);
+  const afterRestart = replayDemoVirtualAccount(JSON.parse(JSON.stringify(journal)), timestamp);
+  assert.deepEqual(beforeRestart, { dailyRealizedPnlUsd: 10, peakEquityUsd: 310 });
+  assert.deepEqual(afterRestart, beforeRestart);
 });
 
 test('DEMO engine journals an entry reservation before submit and releases it when the kill switch races', async () => {

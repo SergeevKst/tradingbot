@@ -71,7 +71,8 @@ export async function runDemoLoop(dependencies = {}) {
     const workingOrders = (orders.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus));
     if (workingOrders.length > 0) throw new Error('DEMO startup reconciliation found working orders; refusing a new entry until they are reconciled.');
     logger.info('demo startup reconciled', { host: client.baseUrl, symbol: DEMO_SYMBOL, openPositions: openPositions.length, workingOrders: workingOrders.length });
-    const session = await createDemoSession({ adapter: createDemoExecutionAdapter({ demo: true, client, accountProvider }), riskConfig: config.risk, journal: createJournal({ filePath: journalFile }), stateFile });
+    const journal = createJournal({ filePath: journalFile });
+    const session = await createDemoSession({ adapter: createDemoExecutionAdapter({ demo: true, client, accountProvider, journal }), riskConfig: config.risk, journal, stateFile });
     const providerConfig = (dependencies.loadTraderProviderConfig ?? loadTraderProviderConfig)();
     if (!providerConfig.enabled) throw new Error('demo:loop requires AI_TRADER_ENABLED=true; refusing a disabled Trader.');
     const trader = (dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig)({ config: providerConfig, transport: (dependencies.createCodexCliTransport ?? createCodexCliTransport)({ command: providerConfig.command, timeoutMs: providerConfig.timeoutMs, maxCallsPerHour: providerConfig.maxCallsPerHour, env: providerConfig.childEnv, logger }), journal: session.journal, logger });
