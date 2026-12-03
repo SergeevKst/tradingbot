@@ -66,6 +66,7 @@ function recordingFetch(resolver) {
 }
 
 test('REST: an unknown base URL is refused at construction', () => {
+  assert.doesNotThrow(() => createBybitRestMarketDataAdapter({ baseUrl: 'https://api-demo.bybit.com', fetchImpl: async () => response({}) }));
   assert.throws(
     () => createBybitRestMarketDataAdapter({ baseUrl: 'https://evil.example', fetchImpl: async () => response({}) }),
     ConfigurationError,
