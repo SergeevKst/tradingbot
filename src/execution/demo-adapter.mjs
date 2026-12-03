@@ -44,6 +44,10 @@ export function createDemoExecutionAdapter(options) {
   const sleep = options.sleep ?? (async () => {});
   const killSwitch = options.killSwitch;
   const protectionTickSize = options.protectionTickSize ?? 0.1;
+  // An orderLinkId is deterministic for an entry intent. Keep its claim until
+  // an explicit reconciliation proves the outcome, so a caller retry cannot
+  // create a second Demo order while the first result is ambiguous.
+  const entryClaims = new Set();
   if (!Number.isFinite(protectionTickSize) || protectionTickSize <= 0) throw new ConfigError('DemoExecutionAdapter protectionTickSize must be a finite number > 0');
 
   function admit(proposal, riskResult) {
@@ -117,6 +121,10 @@ export function createDemoExecutionAdapter(options) {
       const denied = admit(proposal, riskResult);
       if (denied) return denied;
       const orderLinkId = createClientOrderId(createIdempotencyKey({ strategyId: proposal.strategyId, intentId: proposal.intentId ?? proposal.strategyId, symbol: proposal.symbol, side: proposal.side, type: 'MARKET', quantity: riskResult.estimatedQuantity, stopLossPrice: proposal.stopLossPrice, takeProfitPrice: proposal.takeProfitPrice }));
+      if (entryClaims.has(orderLinkId)) {
+        return { ok: false, duplicate: true, reasonCode: REASON_CODE.DUPLICATE_PROPOSAL, message: 'Demo entry with this orderLinkId is already submitted or reconciling; refusing a duplicate.', orderLinkId };
+      }
+      entryClaims.add(orderLinkId);
       const body = { symbol: proposal.symbol, side: proposal.side === 'LONG' ? 'Buy' : 'Sell', orderType: 'Market', qty: String(riskResult.estimatedQuantity), timeInForce: 'IOC', positionIdx: 0, reduceOnly: false, orderLinkId, takeProfit: String(proposal.takeProfitPrice), stopLoss: String(proposal.stopLossPrice), tpslMode: 'Full', tpOrderType: 'Market', slOrderType: 'Market' };
       try {
         const order = await client.placeOrder(body);
@@ -146,6 +154,20 @@ export function createDemoExecutionAdapter(options) {
     },
     async closePosition({ symbol, quantity, side }) {
       return this.reducePosition({ symbol, quantity, side });
+    },
+    /** Emergency-only, reduce-only convergence used by the runtime kill switch. */
+    async emergencyFlatten({ symbol = DEMO_SYMBOL } = {}) {
+      if (symbol !== DEMO_SYMBOL || typeof client.cancelAllOrders !== 'function') {
+        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten requires cancelAllOrders capability.' };
+      }
+      await client.cancelAllOrders({ symbol });
+      const current = await position(symbol);
+      if (current === null) return { ok: true, cancelled: true, position: null };
+      const closed = await this.closePosition({ symbol, quantity: current.quantity, side: current.side });
+      if (!closed.ok) return { ...closed, cancelled: true };
+      const flat = await position(symbol, (value) => value === null);
+      if (flat !== null) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten did not confirm FLAT position.', cancelled: true, position: flat };
+      return { ok: true, cancelled: true, closed, position: null };
     },
     async modifyPositionProtection({ symbol, stopLoss, takeProfit }) {
       if (symbol !== DEMO_SYMBOL) return { ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: 'Demo symbol whitelist refused.' };
