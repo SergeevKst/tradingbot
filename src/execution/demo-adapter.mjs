@@ -90,9 +90,37 @@ export function createDemoExecutionAdapter(options) {
   const sleep = options.sleep ?? (async () => {});
   const killSwitch = options.killSwitch;
   const protectionTickSize = options.protectionTickSize ?? 0.1;
+  // Demo-ops v1 (goal 2): the executable symbol set is DEMO_SYMBOL plus an
+  // operator-supplied allowlist, which may be a function (re-evaluated per
+  // admission) so a position can always be closed even after its symbol leaves
+  // the refreshed TOP-N universe. Default is BTCUSDT ONLY — every existing call
+  // site and test keeps the historical single-symbol whitelist. Widening this
+  // never widens the risk limits: DEMO_BUDGET_USD total notional and the Risk
+  // Engine's per-symbol cap still bound every entry.
+  const staticSymbols = new Set([DEMO_SYMBOL]);
+  for (const symbol of Array.isArray(options.symbolAllowlist) ? options.symbolAllowlist : []) {
+    if (typeof symbol === 'string' && /^[A-Z0-9]{2,20}$/.test(symbol.trim().toUpperCase())) staticSymbols.add(symbol.trim().toUpperCase());
+  }
+  if (options.symbolAllowlistProvider !== undefined && options.symbolAllowlistProvider !== null && typeof options.symbolAllowlistProvider !== 'function') {
+    throw new ConfigError('DemoExecutionAdapter symbolAllowlistProvider must be a function');
+  }
+  const allowlistProvider = typeof options.symbolAllowlistProvider === 'function' ? options.symbolAllowlistProvider : null;
+  async function allowedSymbols() {
+    if (allowlistProvider === null) return staticSymbols;
+    const set = new Set(staticSymbols);
+    let dynamic;
+    try { dynamic = await allowlistProvider(); } catch { dynamic = []; }
+    for (const symbol of dynamic ?? []) {
+      if (typeof symbol === 'string' && /^[A-Z0-9]{2,20}$/.test(symbol.trim().toUpperCase())) set.add(symbol.trim().toUpperCase());
+    }
+    return set;
+  }
+  const isAllowedSymbol = async (symbol) => typeof symbol === 'string' && (await allowedSymbols()).has(symbol.trim().toUpperCase());
   const instrumentSpecProvider = options.instrumentSpecProvider;
   if (instrumentSpecProvider !== undefined && typeof instrumentSpecProvider !== 'function') throw new ConfigError('DemoExecutionAdapter instrumentSpecProvider must be a function');
-  let instrumentSpec = null;
+  // Per-symbol: a TOP-N universe must never reuse BTCUSDT's tick/lot for
+  // another instrument. The cache key is the normalized symbol.
+  const instrumentSpecs = new Map();
   // An orderLinkId is deterministic for an entry intent. Keep its claim until
   // an explicit reconciliation proves the outcome, so a caller retry cannot
   // create a second Demo order while the first result is ambiguous.
@@ -100,20 +128,25 @@ export function createDemoExecutionAdapter(options) {
   if (!Number.isFinite(protectionTickSize) || protectionTickSize <= 0) throw new ConfigError('DemoExecutionAdapter protectionTickSize must be a finite number > 0');
 
   async function instrumentSpecFor(symbol) {
-    if (instrumentSpec) return instrumentSpec;
+    const key = typeof symbol === 'string' ? symbol.trim().toUpperCase() : '';
+    const cached = instrumentSpecs.get(key);
+    if (cached) return cached;
+    let spec;
     if (typeof instrumentSpecProvider === 'function') {
-      instrumentSpec = Object.freeze({ ...DEFAULT_INSTRUMENT_SPEC, ...instrumentSpecProvider(symbol) });
-      return instrumentSpec;
+      spec = Object.freeze({ ...DEFAULT_INSTRUMENT_SPEC, ...instrumentSpecProvider(symbol) });
+    } else if (typeof client.getInstrumentsInfo !== 'function') {
+      spec = DEFAULT_INSTRUMENT_SPEC;
+    } else {
+      spec = parseInstrumentSpec(await client.getInstrumentsInfo({ symbol }), symbol);
     }
-    if (typeof client.getInstrumentsInfo !== 'function') return DEFAULT_INSTRUMENT_SPEC;
-    instrumentSpec = parseInstrumentSpec(await client.getInstrumentsInfo({ symbol }), symbol);
-    return instrumentSpec;
+    instrumentSpecs.set(key, spec);
+    return spec;
   }
 
-  function admit(proposal, riskResult) {
+  async function admit(proposal, riskResult) {
     if (killSwitch?.isEngaged?.()) return { ok: false, reasonCode: REASON_CODE.KILL_SWITCH_ENGAGED, message: 'Demo kill switch is engaged.' };
     if (!riskResult?.approved) return { ok: false, reasonCode: REASON_CODE.EXECUTION_REQUIRES_APPROVAL, message: 'Demo execution requires Risk Engine approval.' };
-    if (proposal.symbol !== DEMO_SYMBOL) return { ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: `Demo symbol must be ${DEMO_SYMBOL}.` };
+    if (!await isAllowedSymbol(proposal.symbol)) return { ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: `Demo symbol ${proposal.symbol} is outside the executable whitelist (${DEMO_SYMBOL} plus the operator allowlist).` };
     const notional = Number(proposal.entryPrice) * Number(riskResult.estimatedQuantity);
     if (!Number.isFinite(notional) || notional <= 0 || notional > DEMO_BUDGET_USD) return { ok: false, reasonCode: REASON_CODE.RISK_LIMIT_EXCEEDED, message: `Demo notional must be > 0 and <= ${DEMO_BUDGET_USD} USDT.` };
     return null;
@@ -159,8 +192,13 @@ export function createDemoExecutionAdapter(options) {
 
   async function readVirtualLedger() {
     if (typeof client.getExecutions !== 'function' || typeof client.getTransactionLog !== 'function') return null;
+    // With the historical single-symbol whitelist keep the exact old query;
+    // a TOP-N universe reads executions for the whole linear category so the
+    // virtual ledger folds every tracked symbol.
+    const symbols = await allowedSymbols();
+    const executionParams = symbols.size === 1 && symbols.has(DEMO_SYMBOL) ? { symbol: DEMO_SYMBOL } : {};
     const [executionResult, fundingResult, rawAccount] = await Promise.all([
-      client.getExecutions({ symbol: DEMO_SYMBOL }), client.getTransactionLog({ accountType: 'UNIFIED', category: 'linear' }), accountProvider(),
+      client.getExecutions(executionParams), client.getTransactionLog({ accountType: 'UNIFIED', category: 'linear' }), accountProvider(),
     ]);
     const { buildDemoVirtualLedger } = await import('../session/demo-session-v2.mjs');
     const funding = (fundingResult?.list ?? []).filter((record) => /funding/i.test(String(record?.type ?? record?.transactionType ?? '')));
@@ -178,7 +216,7 @@ export function createDemoExecutionAdapter(options) {
     kind: () => 'DEMO',
     canPlaceRealOrders: false,
     async openPosition({ proposal, riskResult }) {
-      const denied = admit(proposal, riskResult);
+      const denied = await admit(proposal, riskResult);
       if (denied) return denied;
       let spec;
       let normalizedQuantity;
@@ -219,7 +257,7 @@ export function createDemoExecutionAdapter(options) {
     },
     async reducePosition({ symbol, quantity, side }) {
       const before = await position(symbol);
-      if (symbol !== DEMO_SYMBOL || !before || !Number.isFinite(quantity) || quantity <= 0 || !side) return { ok: false, reasonCode: REASON_CODE.UNREPRESENTABLE_QUANTITY, message: 'Invalid Demo reduce request.' };
+      if (!await isAllowedSymbol(symbol) || !before || !Number.isFinite(quantity) || quantity <= 0 || !side) return { ok: false, reasonCode: REASON_CODE.UNREPRESENTABLE_QUANTITY, message: 'Invalid Demo reduce request.' };
       const requested = Math.min(quantity, before.quantity);
       const order = await client.placeOrder({ symbol, side: side === 'LONG' || side === 'Buy' ? 'Sell' : 'Buy', orderType: 'Market', qty: String(requested), timeInForce: 'IOC', positionIdx: 0, reduceOnly: true });
       const after = await position(symbol, (current) => current === null || current.quantity < before.quantity);
@@ -231,22 +269,38 @@ export function createDemoExecutionAdapter(options) {
     async closePosition({ symbol, quantity, side }) {
       return this.reducePosition({ symbol, quantity, side });
     },
-    /** Emergency-only, reduce-only convergence used by the runtime kill switch. */
-    async emergencyFlatten({ symbol = DEMO_SYMBOL } = {}) {
-      if (symbol !== DEMO_SYMBOL || typeof client.cancelAllOrders !== 'function') {
+    /**
+     * Emergency-only, reduce-only convergence used by the runtime kill switch.
+     * Demo-ops v1: with no explicit symbol it converges EVERY allowlisted
+     * symbol that still holds a position or a working order (TOP-N universe);
+     * with a symbol it keeps the historical single-symbol behavior. FLAT is
+     * only true when every targeted symbol was exchange-confirmed flat.
+     */
+    async emergencyFlatten({ symbol } = {}) {
+      if (typeof client.cancelAllOrders !== 'function') {
         return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten requires cancelAllOrders capability.' };
       }
-      await client.cancelAllOrders({ symbol });
-      const current = await position(symbol);
-      if (current === null) return { ok: true, cancelled: true, position: null };
-      const closed = await this.closePosition({ symbol, quantity: current.quantity, side: current.side });
-      if (!closed.ok) return { ...closed, cancelled: true };
-      const flat = await position(symbol, (value) => value === null);
-      if (flat !== null) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten did not confirm FLAT position.', cancelled: true, position: flat };
-      return { ok: true, cancelled: true, closed, position: null };
+      const targets = symbol !== undefined ? [symbol] : [...(await allowedSymbols())];
+      const results = [];
+      for (const target of targets) {
+        if (!(await isAllowedSymbol(target))) {
+          results.push({ symbol: target, ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: 'Flatten target outside the executable whitelist.' });
+          continue;
+        }
+        await client.cancelAllOrders({ symbol: target });
+        const current = await position(target);
+        if (current === null) { results.push({ symbol: target, ok: true, cancelled: true, position: null }); continue; }
+        const closed = await this.closePosition({ symbol: target, quantity: current.quantity, side: current.side });
+        if (!closed.ok) { results.push({ symbol: target, ...closed, cancelled: true }); continue; }
+        const flat = await position(target, (value) => value === null);
+        if (flat !== null) results.push({ symbol: target, ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten did not confirm FLAT position.', cancelled: true, position: flat });
+        else results.push({ symbol: target, ok: true, cancelled: true, closed, position: null });
+      }
+      const allOk = results.every((result) => result.ok === true);
+      return { ok: allOk, cancelled: true, results, position: null };
     },
     async modifyPositionProtection({ symbol, stopLoss, takeProfit }) {
-      if (symbol !== DEMO_SYMBOL) return { ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: 'Demo symbol whitelist refused.' };
+      if (!await isAllowedSymbol(symbol)) return { ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: 'Demo symbol whitelist refused.' };
       let normalizedStopLoss; let normalizedTakeProfit;
       try {
         const spec = await instrumentSpecFor(symbol);
