@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
 import { createDemoTrader } from '../scripts/demo_loop.mjs';
+import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
+import { createTradingEngine } from '../src/ai/trading-engine.mjs';
+import { topUniverse } from './fixtures/trader-context-snapshot.mjs';
 
 const providerConfig = { enabled: true, model: 'gpt-6.1-terra' };
 const transport = { complete: async () => { throw new Error('transport must not be called'); } };
@@ -57,4 +60,50 @@ test('DEMO CONTROLLED VERDICT: refuses every non-DEMO composition', async () => 
     () => createDemoTrader({ config: config({ tradingMode: 'PAPER', controlledFile: 'fixture.json' }), providerConfig, transport, journal: journal().journal, logger, readArtifact: async () => '[]' }),
     /DEMO-only/,
   );
+});
+
+test('DEMO CONTROLLED VERDICT: a bounded unavailable window closes and the next ENTER is serviced', async () => {
+  const captured = journal();
+  const enter = JSON.parse(await readFile(new URL('./fixtures/controlled-demo-verdict.json', import.meta.url), 'utf8'))[0];
+  const trader = createControlledDemoTrader([
+    { throw: 'CONTROLLED_MODEL_UNAVAILABLE_WINDOW', unavailable_window_iterations: 2 },
+    enter,
+  ], captured.journal);
+  let submitted = 0;
+  const session = {
+    mode: 'DEMO', journal: { ...captured.journal, async read() { return { events: captured.events }; } },
+    getOpenPositions: async () => [], getPosition: async () => null,
+    onMarketUpdate: async () => ({ closed: [], updated: 0 }),
+    killSwitchState: () => ({ engaged: false }),
+    submit: async () => { submitted += 1; return { executed: true }; },
+  };
+  const snapshot = { ...topUniverse()[0], timestamp: new Date(1_767_225_600_000).toISOString() };
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot] }, trader, now: () => 1_767_225_600_000, logger });
+
+  assert.equal((await engine.cycle()).entry.status, 'NO_TRADE');
+  assert.equal((await engine.cycle()).entry.status, 'NO_TRADE');
+  assert.equal((await engine.cycle()).entry.status, 'ENTERED');
+  assert.equal(submitted, 1);
+  assert.equal(trader.calls(), 3, 'the bounded outage is consumed before normal servicing resumes');
+});
+
+test('DEMO CONTROLLED VERDICT: genuine mode keeps the model budget gate unchanged', async () => {
+  let calls = 0;
+  const session = {
+    mode: 'PAPER',
+    journal: { async record() {}, async read() { return { events: [{ eventType: 'AI_DECISION_CALL', timestamp: new Date(1_767_225_600_000).toISOString(), metadata: { cost: { spent: true, input: 1, output: 0 } } }] }; } },
+    getOpenPositions: async () => [], onMarketUpdate: async () => ({ closed: [], updated: 0 }),
+    killSwitchState: () => ({ engaged: false }),
+    submit: async () => { throw new Error('budget gate must prevent submit'); },
+  };
+  const engine = createTradingEngine({
+    session,
+    marketData: { getSnapshots: async () => [{ ...topUniverse()[0], timestamp: new Date(1_767_225_600_000).toISOString() }] },
+    trader: { controlledDemoEvidence: true, decide: async () => { calls += 1; return { ok: false }; } },
+    budget: { maxCallsPerDay: 1 }, now: () => 1_767_225_600_000, logger,
+  });
+
+  const result = await engine.cycle();
+  assert.equal(result.entry.status, 'BUDGET_REFUSED');
+  assert.equal(calls, 0);
 });

@@ -178,7 +178,10 @@ export function createDemoExecutionAdapter(options) {
     },
     getAccountState: async () => accountProvider(),
     getPosition: async (symbol) => position(symbol),
-    getOpenPositions: async () => (await accountProvider()).positions.map(normalizeDemoPosition).filter((item) => item !== null),
+    getOpenPositions: async () => {
+      const rows = (await accountProvider())?.positions;
+      return (Array.isArray(rows) ? rows : []).map(normalizeDemoPosition).filter((item) => item !== null);
+    },
     getVirtualLedger: readVirtualLedger,
     onMarketUpdate: async () => ({ closed: [], updated: 0, errors: [] }),
   };

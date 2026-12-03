@@ -13,6 +13,30 @@ import { createScriptedTrader } from './scripted-trader.mjs';
 export const CONTROLLED_DEMO_ORIGIN = 'controlled';
 
 /**
+ * Expand a bounded, operator-authored outage window before handing outcomes to
+ * the generic scripted port. The generic port intentionally repeats its final
+ * item forever; a controlled outage therefore must be followed by a normal
+ * outcome and expanded explicitly rather than relying on retry timing.
+ *
+ * @param {unknown} artifact
+ * @returns {unknown}
+ */
+function expandUnavailableWindows(artifact) {
+  if (!Array.isArray(artifact)) return artifact;
+  return artifact.flatMap((item) => {
+    const iterations = item?.throw === 'CONTROLLED_MODEL_UNAVAILABLE_WINDOW'
+      ? item.unavailable_window_iterations
+      : undefined;
+    if (iterations === undefined) return [item];
+    if (!Number.isSafeInteger(iterations) || iterations < 1) {
+      throw new ConfigError('controlled unavailable window iterations must be a positive integer');
+    }
+    const { unavailable_window_iterations: _windowIterations, ...outage } = item;
+    return Array.from({ length: iterations }, () => outage);
+  });
+}
+
+/**
  * @param {unknown} artifact Parsed JSON array in the existing scripted-trader outcome schema.
  * @param {{ record: (event: object) => Promise<void> }} journal
  */
@@ -20,7 +44,7 @@ export function createControlledDemoTrader(artifact, journal) {
   if (!journal || typeof journal.record !== 'function') {
     throw new ConfigError('controlled DEMO trader requires a durable journal');
   }
-  const scripted = createScriptedTrader(artifact);
+  const scripted = createScriptedTrader(expandUnavailableWindows(artifact));
   return Object.freeze({
     controlledDemoEvidence: true,
     async decide(request) {

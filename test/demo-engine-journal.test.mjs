@@ -39,6 +39,20 @@ test('DEMO session exposes canonical positions for the Risk Engine account proje
   assert.equal(account.openPositions, account.positions, 'the observer alias must refer to the Risk Engine collection');
 });
 
+test('DEMO adapter projects an absent exchange positions collection as an empty array', async () => {
+  const { createDemoExecutionAdapter } = await import('../src/execution/demo-adapter.mjs');
+  const client = {
+    demo: true, baseUrl: 'https://api-demo.bybit.com', placeOrder: async () => ({}), setTradingStop: async () => ({}),
+  };
+  const adapter = createDemoExecutionAdapter({
+    demo: true,
+    client,
+    accountProvider: async () => ({}),
+    journal: { async record() {} },
+  });
+  assert.deepEqual(await adapter.getOpenPositions(), []);
+});
+
 test('DEMO exchange virtual ledger accumulates multi-fill fees, funding, unrealized PnL and resets UTC daily counters', () => {
   const ledger = buildDemoVirtualLedger({
     timestamp: Date.parse('2026-01-02T00:00:01.000Z'),
