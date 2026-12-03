@@ -7,6 +7,52 @@ import { createClientOrderId, createIdempotencyKey } from '../reconciliation/ide
 
 const RECONCILE_ATTEMPTS = 3;
 
+const DEFAULT_INSTRUMENT_SPEC = Object.freeze({ qtyStep: 0.001, minOrderQty: 0.001, tickSize: 0.1 });
+
+function parseInstrumentSpec(result, symbol) {
+  const row = (result?.list ?? []).find((item) => item?.symbol === symbol);
+  const lot = row?.lotSizeFilter ?? {};
+  const price = row?.priceFilter ?? {};
+  const numeric = (value, fallback) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  };
+  return Object.freeze({
+    qtyStep: numeric(lot.qtyStep, DEFAULT_INSTRUMENT_SPEC.qtyStep),
+    minOrderQty: numeric(lot.minOrderQty, DEFAULT_INSTRUMENT_SPEC.minOrderQty),
+    tickSize: numeric(price.tickSize, DEFAULT_INSTRUMENT_SPEC.tickSize),
+  });
+}
+
+function floorQuantity(quantity, spec) {
+  const units = Math.floor((quantity / spec.qtyStep) + 1e-9);
+  return Number((units * spec.qtyStep).toFixed(12));
+}
+
+function roundPrice(price, spec) {
+  return Number((Math.round(price / spec.tickSize) * spec.tickSize).toFixed(12));
+}
+
+function decimalString(value) {
+  const number = Number(value);
+  return Number.isInteger(number) ? String(number) : String(Number(number.toPrecision(15)));
+}
+
+function normalizePrice(price, spec) {
+  return decimalString(roundPrice(Number(price), spec));
+}
+
+function normalizeQuantity(quantity, spec) {
+  return decimalString(floorQuantity(Number(quantity), spec));
+}
+
+function errorExchangeDetail(error) {
+  const retCode = error?.details?.retCode;
+  if (retCode == null || retCode === 0) return '';
+  const retMsg = error?.details?.retMsg ?? error?.message ?? '';
+  return ` exchange retCode=${retCode}${retMsg ? ` retMsg=${retMsg}` : ''}`;
+}
+
 /** Translate a raw Bybit V5 row into TradingEngine's position shape. */
 export function normalizeDemoPosition(raw) {
   if (raw === null || typeof raw !== 'object') return null;
@@ -44,11 +90,25 @@ export function createDemoExecutionAdapter(options) {
   const sleep = options.sleep ?? (async () => {});
   const killSwitch = options.killSwitch;
   const protectionTickSize = options.protectionTickSize ?? 0.1;
+  const instrumentSpecProvider = options.instrumentSpecProvider;
+  if (instrumentSpecProvider !== undefined && typeof instrumentSpecProvider !== 'function') throw new ConfigError('DemoExecutionAdapter instrumentSpecProvider must be a function');
+  let instrumentSpec = null;
   // An orderLinkId is deterministic for an entry intent. Keep its claim until
   // an explicit reconciliation proves the outcome, so a caller retry cannot
   // create a second Demo order while the first result is ambiguous.
   const entryClaims = new Set();
   if (!Number.isFinite(protectionTickSize) || protectionTickSize <= 0) throw new ConfigError('DemoExecutionAdapter protectionTickSize must be a finite number > 0');
+
+  async function instrumentSpecFor(symbol) {
+    if (instrumentSpec) return instrumentSpec;
+    if (typeof instrumentSpecProvider === 'function') {
+      instrumentSpec = Object.freeze({ ...DEFAULT_INSTRUMENT_SPEC, ...instrumentSpecProvider(symbol) });
+      return instrumentSpec;
+    }
+    if (typeof client.getInstrumentsInfo !== 'function') return DEFAULT_INSTRUMENT_SPEC;
+    instrumentSpec = parseInstrumentSpec(await client.getInstrumentsInfo({ symbol }), symbol);
+    return instrumentSpec;
+  }
 
   function admit(proposal, riskResult) {
     if (killSwitch?.isEngaged?.()) return { ok: false, reasonCode: REASON_CODE.KILL_SWITCH_ENGAGED, message: 'Demo kill switch is engaged.' };
@@ -120,25 +180,41 @@ export function createDemoExecutionAdapter(options) {
     async openPosition({ proposal, riskResult }) {
       const denied = admit(proposal, riskResult);
       if (denied) return denied;
+      let spec;
+      let normalizedQuantity;
+      let normalizedStopLoss;
+      let normalizedTakeProfit;
+      try {
+        spec = await instrumentSpecFor(proposal.symbol);
+        normalizedQuantity = normalizeQuantity(riskResult.estimatedQuantity, spec);
+        normalizedStopLoss = normalizePrice(proposal.stopLossPrice, spec);
+        normalizedTakeProfit = normalizePrice(proposal.takeProfitPrice, spec);
+      } catch (error) {
+        return { ok: false, reasonCode: REASON_CODE.INVALID_MARKET_STATE, message: `Demo instrument spec could not be resolved.${errorExchangeDetail(error)}`, proposal: { symbol: proposal.symbol } };
+      }
+      const normalizedQuantityNumber = Number(normalizedQuantity);
+      if (!Number.isFinite(normalizedQuantityNumber) || normalizedQuantityNumber < spec.minOrderQty) return { ok: false, reasonCode: REASON_CODE.UNREPRESENTABLE_QUANTITY, message: `Normalized Demo quantity ${normalizedQuantityNumber} is below instrument minOrderQty ${spec.minOrderQty}.` };
+      const normalizedNotional = normalizedQuantityNumber * Number(proposal.entryPrice);
+      if (!Number.isFinite(normalizedNotional) || normalizedNotional <= 0 || normalizedNotional > DEMO_BUDGET_USD) return { ok: false, reasonCode: REASON_CODE.RISK_LIMIT_EXCEEDED, message: `Normalized Demo notional must be > 0 and <= ${DEMO_BUDGET_USD} USDT.` };
       const orderLinkId = createClientOrderId(createIdempotencyKey({ strategyId: proposal.strategyId, intentId: proposal.intentId ?? proposal.strategyId, symbol: proposal.symbol, side: proposal.side, type: 'MARKET', quantity: riskResult.estimatedQuantity, stopLossPrice: proposal.stopLossPrice, takeProfitPrice: proposal.takeProfitPrice }));
       if (entryClaims.has(orderLinkId)) {
         return { ok: false, duplicate: true, reasonCode: REASON_CODE.DUPLICATE_PROPOSAL, message: 'Demo entry with this orderLinkId is already submitted or reconciling; refusing a duplicate.', orderLinkId };
       }
       entryClaims.add(orderLinkId);
-      const body = { symbol: proposal.symbol, side: proposal.side === 'LONG' ? 'Buy' : 'Sell', orderType: 'Market', qty: String(riskResult.estimatedQuantity), timeInForce: 'IOC', positionIdx: 0, reduceOnly: false, orderLinkId, takeProfit: String(proposal.takeProfitPrice), stopLoss: String(proposal.stopLossPrice), tpslMode: 'Full', tpOrderType: 'Market', slOrderType: 'Market' };
+      const body = { symbol: proposal.symbol, side: proposal.side === 'LONG' ? 'Buy' : 'Sell', orderType: 'Market', qty: normalizedQuantity, timeInForce: 'IOC', positionIdx: 0, reduceOnly: false, orderLinkId, takeProfit: normalizedTakeProfit, stopLoss: normalizedStopLoss, tpslMode: 'Full', tpOrderType: 'Market', slOrderType: 'Market' };
       try {
         const order = await client.placeOrder(body);
         const exchangeOrder = await findOrderByLinkId(proposal.symbol, orderLinkId);
-        if (exchangeOrder && (!['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus) || Number(exchangeOrder.cumExecQty) <= 0 || Number(exchangeOrder.avgPrice) <= 0)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry fill was not confirmed by exchange quantity and average price.', order, orderLinkId };
+        if (exchangeOrder && (!['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus) || Number(exchangeOrder.cumExecQty) <= 0 || Number(exchangeOrder.avgPrice) <= 0)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry fill was not confirmed by exchange quantity and average price.', order, orderLinkId, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
         const confirmed = await position(proposal.symbol);
-        if (!confirmed) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry outcome is ambiguous; exchange position was not confirmed and was not resent.', order, orderLinkId };
-        if (exchangeOrder && (!matchesProtection(confirmed.stopLoss, proposal.stopLossPrice) || !matchesProtection(confirmed.takeProfit, proposal.takeProfitPrice))) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry protection was not confirmed by exchange read-back.', order, orderLinkId, position: confirmed };
-        return { ok: true, order, orderLinkId, fill: exchangeOrder ? { averagePrice: Number(exchangeOrder.avgPrice), cumulativeExecutedQty: Number(exchangeOrder.cumExecQty) } : null, position: confirmed, protection: { takeProfit: proposal.takeProfitPrice, stopLoss: proposal.stopLossPrice, exchangeSide: true } };
-      } catch {
+        if (!confirmed) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry outcome is ambiguous; exchange position was not confirmed and was not resent.', order, orderLinkId, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+        if (exchangeOrder && (!matchesProtection(confirmed.stopLoss, normalizedStopLoss) || !matchesProtection(confirmed.takeProfit, normalizedTakeProfit))) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry protection was not confirmed by exchange read-back.', order, orderLinkId, position: confirmed, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+        return { ok: true, order, orderLinkId, fill: exchangeOrder ? { averagePrice: Number(exchangeOrder.avgPrice), cumulativeExecutedQty: Number(exchangeOrder.cumExecQty) } : null, position: confirmed, protection: { takeProfit: normalizedTakeProfit, stopLoss: normalizedStopLoss, exchangeSide: true }, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+      } catch (error) {
         const exchangeOrder = await findOrderByLinkId(proposal.symbol, orderLinkId).catch(() => null);
         const confirmed = await position(proposal.symbol).catch(() => null);
-        if (confirmed && exchangeOrder && ['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus) && Number(exchangeOrder.cumExecQty) > 0 && Number(exchangeOrder.avgPrice) > 0) return { ok: true, order: exchangeOrder, orderLinkId, fill: { averagePrice: Number(exchangeOrder.avgPrice), cumulativeExecutedQty: Number(exchangeOrder.cumExecQty) }, position: confirmed, reconciled: true, protection: { takeProfit: proposal.takeProfitPrice, stopLoss: proposal.stopLossPrice, exchangeSide: true } };
-        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry outcome is unknown; reconciled by orderLinkId and was not resent.', orderLinkId };
+        if (confirmed && exchangeOrder && ['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus) && Number(exchangeOrder.cumExecQty) > 0 && Number(exchangeOrder.avgPrice) > 0) return { ok: true, order: exchangeOrder, orderLinkId, fill: { averagePrice: Number(exchangeOrder.avgPrice), cumulativeExecutedQty: Number(exchangeOrder.cumExecQty) }, position: confirmed, reconciled: true, protection: { takeProfit: normalizedTakeProfit, stopLoss: normalizedStopLoss, exchangeSide: true }, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: `Demo entry outcome is unknown; reconciled by orderLinkId and was not resent.${errorExchangeDetail(error)}`, orderLinkId, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
       }
     },
     async reducePosition({ symbol, quantity, side }) {
@@ -171,10 +247,18 @@ export function createDemoExecutionAdapter(options) {
     },
     async modifyPositionProtection({ symbol, stopLoss, takeProfit }) {
       if (symbol !== DEMO_SYMBOL) return { ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: 'Demo symbol whitelist refused.' };
-      const result = await client.setTradingStop({ symbol, positionIdx: 0, tpslMode: 'Full', ...(stopLoss != null ? { stopLoss: String(stopLoss), slOrderType: 'Market' } : {}), ...(takeProfit != null ? { takeProfit: String(takeProfit), tpOrderType: 'Market' } : {}) });
-      const confirmed = await position(symbol, (current) => current !== null && matchesProtection(current.stopLoss, stopLoss) && matchesProtection(current.takeProfit, takeProfit));
-      if (!confirmed || !matchesProtection(confirmed.stopLoss, stopLoss) || !matchesProtection(confirmed.takeProfit, takeProfit)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo protection outcome is ambiguous; requested exchange protection was not verified.', result };
-      return { ok: true, result, position: confirmed, protection: { stopLoss, takeProfit, exchangeSide: true } };
+      let normalizedStopLoss; let normalizedTakeProfit;
+      try {
+        const spec = await instrumentSpecFor(symbol);
+        normalizedStopLoss = stopLoss != null ? normalizePrice(stopLoss, spec) : undefined;
+        normalizedTakeProfit = takeProfit != null ? normalizePrice(takeProfit, spec) : undefined;
+      } catch (error) {
+        return { ok: false, reasonCode: REASON_CODE.INVALID_MARKET_STATE, message: `Demo instrument spec could not be resolved.${errorExchangeDetail(error)}`, symbol };
+      }
+      const result = await client.setTradingStop({ symbol, positionIdx: 0, tpslMode: 'Full', ...(normalizedStopLoss != null ? { stopLoss: normalizedStopLoss, slOrderType: 'Market' } : {}), ...(normalizedTakeProfit != null ? { takeProfit: normalizedTakeProfit, tpOrderType: 'Market' } : {}) });
+      const confirmed = await position(symbol, (current) => current !== null && matchesProtection(current.stopLoss, normalizedStopLoss) && matchesProtection(current.takeProfit, normalizedTakeProfit));
+      if (!confirmed || !matchesProtection(confirmed.stopLoss, normalizedStopLoss) || !matchesProtection(confirmed.takeProfit, normalizedTakeProfit)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo protection outcome is ambiguous; requested exchange protection was not verified.', result, normalized: { stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit } };
+      return { ok: true, result, position: confirmed, protection: { stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, exchangeSide: true }, normalized: { stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit } };
     },
     getAccountState: async () => accountProvider(),
     getPosition: async (symbol) => position(symbol),

@@ -45,6 +45,7 @@ export function createBybitDemoRestClient(options = {}) {
     getTransactionLog: (params = {}) => request(DEMO_PATHS.transactionLog, { params: { category, ...params } }),
     getWalletBalance: (params = {}) => request(DEMO_PATHS.walletBalance, { params: { accountType: 'UNIFIED', ...params } }),
     getServerTime: () => request(DEMO_PATHS.serverTime),
+    getInstrumentsInfo: (params = {}) => request(DEMO_PATHS.instrumentsInfo, { params: { category, ...params } }),
     setTradingStop: (body) => request(DEMO_PATHS.tradingStop, { method: 'POST', body: { category, ...body } }),
   });
 }
