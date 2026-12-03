@@ -246,6 +246,14 @@ export function createTradingEngine(options) {
         return { status: 'KILL_SWITCH' };
       }
       const admitted = await session.submit({ proposal: decisionToProposal(decision, now()), market: snapshot });
+      if (!admitted.executed) {
+        await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, decision.symbol, 'ADMISSION_REFUSED', {
+          kind: 'ADMISSION_REFUSED',
+          key,
+          reasonCode: admitted?.reasonCode ?? null,
+          message: admitted?.message ?? null,
+        });
+      }
       if (admitted.executed) {
         await persistPlan(decision.symbol, {
           decision_id: decision.decision_id,

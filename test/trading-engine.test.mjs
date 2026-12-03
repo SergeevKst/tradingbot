@@ -188,3 +188,32 @@ test('ENGINE: confirmed entry re-invokes Trader and applies UPDATE_TP as exchang
   assert.equal((await engine.cycle()).entry.status, 'ENTERED');
   assert.deepEqual(calls, [{ symbol: 'BTCUSDT', takeProfit: 105 }]);
 });
+
+test('ENGINE: journals the execution admission refusal reason after reserving an entry', async () => {
+  const events = [];
+  const decision = {
+    decision_id: 'refused-entry', symbol: 'BTCUSDT', hypothesis: 'admission-evidence', action: 'ENTER_LONG',
+    entry_price: 100, stop_loss: 99, take_profit: 104, confidence: 0.8, trade_plan: plan,
+    invalidation_conditions: [], reevaluation_triggers: [],
+  };
+  const session = {
+    journal: { record: async (event) => events.push(event), read: async () => ({ events }) },
+    onMarketUpdate: async () => ({ closed: [], updated: 0 }), getOpenPositions: async () => [],
+    killSwitchState: () => ({ engaged: false }),
+    submit: async () => ({ executed: false, reasonCode: 'POSITION_NOTIONAL_TOO_SMALL', message: 'Position notional is below the configured minimum.' }),
+  };
+  const engine = createTradingEngine({
+    session, marketData: { getSnapshots: async () => [snapshot(100)] },
+    trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW,
+  });
+
+  const result = await engine.cycle();
+  assert.equal(result.entry.status, 'RISK_REFUSED');
+  assert.deepEqual(events.map((event) => [event.eventType, event.reason, event.metadata]), [
+    [JOURNAL_EVENT.TRADE_PLAN_ACTION, 'ENTRY_DEDUPE', { kind: 'ENTRY_DEDUPE', key: entryDedupeKey(decision) }],
+    [JOURNAL_EVENT.TRADE_PLAN_ACTION, 'ADMISSION_REFUSED', {
+      kind: 'ADMISSION_REFUSED', key: entryDedupeKey(decision),
+      reasonCode: 'POSITION_NOTIONAL_TOO_SMALL', message: 'Position notional is below the configured minimum.',
+    }],
+  ]);
+});
