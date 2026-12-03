@@ -120,3 +120,25 @@ Ordered by what has to happen first. **B1 and B2 are recorded in
 
 Until steps 1–4 are done, PAPER trading is "deterministic strategy + deterministic
 gate" and is honestly observable. It is not "AI paper trading".
+
+## 7. Update — Codex subscription provider and the PAPER bridge
+
+A follow-up task added a Codex provider (the owner's ChatGPT/Codex subscription,
+no API key) and the PAPER bridge this document asked for. Full evidence and the
+residual risks live in [CODEX_INTEGRATION.md](CODEX_INTEGRATION.md); the effect on
+the blockers above is:
+
+| ID | Status after the Codex integration |
+| --- | --- |
+| B3 | **implemented, not yet driven by a loop** — `src/ai/paper-decision-sink.mjs` forwards a validated `AIAnalysis` to `PaperSession.submit()`; the Risk Engine remains the only gate. The sink now requires the canonical PAPER session identity (a TESTNET/TESTNET_ONCE session or a `submit()`-shaped object is refused, and the function that applies the brand is module-private to `paper-session-identity-seal.mjs`: it is on no public surface, so no import, spoofed call stack or factory-path lookalike can forge it) and reserves its decision key and budget slot atomically before submitting — review findings R3-1/R3-2, including both R3-1 residual rounds |
+| B5 | **closed for the AI path** — the sink refuses a snapshot older than `stalenessMs`; the PAPER session itself still has no gate |
+| B8 | **bounded** — measured ≈ 15.9 k input tokens and ≈ 10 s per call, single in-flight call, hourly call budget; the cost is a subscription allowance, not metered billing |
+
+B1, B2, B4, B6, B7 and B9 are unchanged. AI dispatch is still disabled by default
+(`AI_CODEX_ENABLED=false`), and the Telegram live path was not modified.
+
+The sink's duplicate suppression and hourly decision budget are **in-memory**: a
+process restart forgets both. They bound a single run, they are not exactly-once
+guarantees across restarts, and there is still no durable decision identity, no
+persistent budget, no crash recovery and no durable kill switch — that is B6/B7
+work, deliberately out of scope for the R3-1/R3-2 fix.

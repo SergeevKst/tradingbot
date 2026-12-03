@@ -84,6 +84,7 @@ export const FORBIDDEN_EXCHANGE_OPERATIONS = Object.freeze([
  * @property {boolean} canPlaceRealOrders always false in this stage
  * @property {(request: OpenPositionRequest) => Promise<ExecutionResult>} openPosition
  * @property {(input: { symbol: string, price?: number, reason?: string, market?: unknown, timestamp?: string }) => Promise<ExecutionResult>} closePosition
+ * @property {(input: { symbol: string, quantity: number, price?: number, reason?: string, market?: unknown, minNotionalUsd?: number }) => Promise<ExecutionResult>} [reducePosition]
  * @property {(input: { symbol: string, stopLoss?: number | null, takeProfit?: number | null }) => Promise<ExecutionResult>} modifyPositionProtection
  * @property {() => Promise<import('../state/paper-account.mjs').PaperAccountState>} getAccountState
  * @property {(symbol: string) => Promise<import('../state/paper-position.mjs').PaperPosition | null>} getPosition

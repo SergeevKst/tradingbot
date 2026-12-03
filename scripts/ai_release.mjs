@@ -85,6 +85,7 @@ const { values, positionals } = parseArgs({
     'artifact-sha': { type: 'string' },
     'manifest-version': { type: 'string' },
     'manifest-sha': { type: 'string' },
+    'target-version': { type: 'string' },
     slot: { type: 'string' },
     instance: { type: 'string' },
     kind: { type: 'string' },
@@ -425,6 +426,12 @@ async function main() {
       // descriptor at a strictly higher generation. It cannot copy a control
       // file, cannot commit a binding and cannot skip any later obligation.
       const descriptor = validateReleaseDescriptor(readJsonFile(required(values.descriptor, 'descriptor')));
+      if (values['target-version'] !== undefined && descriptor.binding.manifestVersion !== values['target-version']) {
+        throw new CoordinationError('rollback target version does not match the supplied descriptor', {
+          code: COORDINATION_ERROR_CODE.INVALID_EVIDENCE,
+          details: { targetVersion: values['target-version'], descriptorVersion: descriptor.binding.manifestVersion },
+        });
+      }
       const result = startRollback(store, {
         descriptor,
         transitionId: required(values['transition-id'], 'transition-id'),

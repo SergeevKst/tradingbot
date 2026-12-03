@@ -16,6 +16,7 @@ import { ConfigurationError } from '../../errors/taxonomy.mjs';
 export const BYBIT_REST_BASE_URLS = Object.freeze({
   MAINNET: 'https://api.bybit.com',
   TESTNET: 'https://api-testnet.bybit.com',
+  DEMO: 'https://api-demo.bybit.com',
 });
 
 /** Public WebSocket hosts, per product category. */

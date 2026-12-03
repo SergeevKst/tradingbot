@@ -19,6 +19,7 @@ import { ConfigError } from '../config/config-error.mjs';
 import { TRADING_MODE, resolveTradingMode } from '../config/trading-mode.mjs';
 import { createPaperSession } from './paper-session.mjs';
 import { createTestnetSession } from './testnet-session.mjs';
+import { createDemoSession } from './demo-session-v2.mjs';
 
 /** The execution adapter a mode is allowed to use. Unknown -> throw. */
 const MODE_TO_ADAPTER_KIND = Object.freeze({
@@ -27,6 +28,7 @@ const MODE_TO_ADAPTER_KIND = Object.freeze({
   // TESTNET_ONCE reuses the exact same authenticated TESTNET adapter; the
   // one-shot distinction is a session option, never a new execution path.
   [TRADING_MODE.TESTNET_ONCE]: 'TESTNET',
+  [TRADING_MODE.DEMO]: 'DEMO',
 });
 
 /**
@@ -80,6 +82,7 @@ export async function createTradingSession(options) {
     // Same canonical TESTNET session and adapter; only the one-shot flag differs.
     return createTestnetSession({ ...(options.testnet ?? {}), oneShot: true });
   }
+  if (mode === TRADING_MODE.DEMO) return createDemoSession(options.demo);
   // adapterKindForMode owns the refusal message, so there is one wording.
   adapterKindForMode(mode);
   throw new ConfigError(`No session for ${mode}`, { field: 'tradingMode', value: mode });

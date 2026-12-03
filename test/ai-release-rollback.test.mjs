@@ -298,6 +298,21 @@ test('rollback CLI: a missing transition id is refused with a nonzero exit', () 
   assert.equal(fixture.store.readRecord().phase, 'ACTIVE');
 });
 
+test('rollback CLI: --target-version must match the descriptor binding or the rollback is refused', () => {
+  const { fixture } = activeFixture();
+  const descriptorPath = writeDescriptor(fixture, 'rollback-target');
+  const mismatch = runCli({ fixture }, { descriptor: descriptorPath, 'transition-id': TRANSITION_ID, 'target-version': 'release-999' });
+  assert.equal(mismatch.status, 1);
+  assert.equal(mismatch.body.ok, false);
+  assert.equal(mismatch.body.error.code, COORDINATION_ERROR_CODE.INVALID_EVIDENCE);
+  assert.match(mismatch.body.error.message, /target version does not match/);
+  assert.equal(fixture.store.readRecord().phase, 'ACTIVE', 'a refused rollback opens no transition');
+  const match = runCli({ fixture }, { descriptor: descriptorPath, 'transition-id': TRANSITION_ID, 'target-version': fixture.descriptor.binding.manifestVersion });
+  assert.equal(match.status, 0, JSON.stringify(match.body));
+  assert.equal(match.body.ok, true);
+  assert.equal(match.body.phase, 'QUIESCING');
+});
+
 test('rollback CLI: a never-staged descriptor is refused with a nonzero exit', () => {
   const { fixture } = activeFixture();
   const descriptorPath = writeDescriptor(fixture, 'unstaged', { ...fixture.descriptor, approvalId: 'approval-never-staged' });

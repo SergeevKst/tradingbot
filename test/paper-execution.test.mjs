@@ -909,3 +909,25 @@ test('DAILY: an unapproved proposal never reaches the executor', async () => {
     await cleanup();
   }
 });
+
+test('PAPER: reduce-only partial close preserves protected residual and journals it', async () => {
+  const { session, cleanup } = await makeSession();
+  try {
+    const market = marketAt(86000);
+    const opened = await session.submit({ proposal: proposal({ entryPrice: 86000 }), market: await market.getSnapshot('BTCUSDT') });
+    assert.equal(opened.executed, true, opened.reasonCode);
+    const before = (await session.getAccountState()).positions[0];
+    market.setTicker({ markPrice: 86400, bid: 86399.9, ask: 86400.1, lastPrice: 86400 });
+    await session.onMarketUpdate(await market.getSnapshot('BTCUSDT'));
+    const reduced = await session.reducePosition({ symbol: 'BTCUSDT', quantity: before.quantity / 2, market: await market.getSnapshot('BTCUSDT'), reason: 'TEST_PARTIAL' });
+    assert.equal(reduced.ok, true, reduced.message);
+    const residual = (await session.getAccountState()).positions[0];
+    assert.equal(residual.quantity, before.quantity - reduced.fill.quantity);
+    assert.equal(residual.stopLoss, before.stopLoss);
+    assert.ok(reduced.fill.netPnlUsd > 0);
+    const { events } = await session.journal.read();
+    assert.ok(events.some((event) => event.eventType === 'POSITION_PARTIALLY_CLOSED'));
+  } finally {
+    await cleanup();
+  }
+});

@@ -95,6 +95,19 @@ export function createBybitRestMarketDataAdapter(options = {}) {
   }
 
   /**
+   * Public ticker inventory. This intentionally uses no `symbol` query so the
+   * caller can rank the current liquid linear universe without a static list.
+   * Raw rows retain Bybit's turnover/open-interest fields for ranking/context;
+   * callers must still validate their own selection.
+   */
+  async function listTickers() {
+    const result = await client.request(BYBIT_REST_PATHS.tickers, { category });
+    const rows = Array.isArray(result.list) ? result.list : [];
+    if (rows.length === 0) throw new DataError(`No tickers returned for category ${category}`);
+    return Object.freeze(rows.map((row) => Object.freeze({ ...row })));
+  }
+
+  /**
    * @param {string} symbol
    * @returns {Promise<Readonly<import('../../domain/market-tick.mjs').MarketTick>>}
    */
@@ -154,7 +167,7 @@ export function createBybitRestMarketDataAdapter(options = {}) {
     const bestBid = orderbook.bids.length > 0 ? orderbook.bids[0][0] : null;
     const bestAsk = orderbook.asks.length > 0 ? orderbook.asks[0][0] : null;
 
-    return createMarketSnapshot({
+    const snapshot = createMarketSnapshot({
       symbol: key,
       timestamp: new Date(now()).toISOString(),
       lastPrice: toFiniteNumber(row.lastPrice),
@@ -167,11 +180,21 @@ export function createBybitRestMarketDataAdapter(options = {}) {
       candles,
       instrument,
     });
+    // These ticker fields are public and optional. Keep an unavailable or
+    // malformed value null: context construction can represent absence without
+    // inventing sentiment data or crashing a protection cycle.
+    return Object.freeze({
+      ...snapshot,
+      fundingRate: toFiniteNumber(row.fundingRate),
+      openInterestUsd: toFiniteNumber(row.openInterestValue),
+      turnover24hUsd: toFiniteNumber(row.turnover24h),
+    });
   }
 
   return Object.freeze({
     kind: () => 'bybit-rest',
     getInstrumentInfo,
+    listTickers,
     getTicker,
     getOrderbook,
     getCandles,

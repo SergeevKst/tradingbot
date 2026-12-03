@@ -1,0 +1,23 @@
+[
+  {
+    "ok": true,
+    "decision": {
+      "decision_id": "controlled_demo_enter_btc_001",
+      "symbol": "BTCUSDT",
+      "action": "ENTER_LONG",
+      "hypothesis": "CONTROLLED TEST DECISION — not an AI verdict",
+      "confidence": 0.5,
+      "entry_price": 90000,
+      "stop_loss": 89100,
+      "take_profit": 91800,
+      "trade_plan": {
+        "breakeven": { "enabled": false, "trigger_r": null, "buffer_pct": null },
+        "trailing": { "enabled": false, "activation_r": null, "distance_pct": null },
+        "partial_close": { "enabled": false, "trigger_r": null, "size_pct": null },
+        "max_hold_minutes": 5
+      },
+      "invalidation_conditions": [{ "kind": "PRICE_LEVEL_CROSS", "direction": "BELOW", "price": 89100 }],
+      "reevaluation_triggers": [{ "kind": "PRICE_MOVE_R", "direction": "ADVERSE", "r_multiple": 0.5 }]
+    }
+  }
+]

@@ -39,6 +39,13 @@ import { savePaperState, loadPaperState, resetPaperState } from '../state/state-
 import { createPaperExecutionAdapter } from '../execution/paper-execution-adapter.mjs';
 import { createDefaultStrategyRegistry, buildMarketContext } from '../strategy/index.mjs';
 
+// The canonical factory entry point lives next to the identity secret
+// (`session/paper-session-identity-seal`), so that the brand can never be typed
+// out of a second module. It is re-exported here to keep the public module name
+// stable for every existing caller; it reaches `buildPaperSessionApi()` below
+// through a lazy import, so the identity/seal modules stay free of this graph.
+export { createPaperSession } from './paper-session-identity-seal.mjs';
+
 /**
  * @typedef {object} PaperSessionOptions
  * @property {import('../config/risk.mjs').RiskLimits} riskConfig
@@ -53,14 +60,20 @@ import { createDefaultStrategyRegistry, buildMarketContext } from '../strategy/i
  */
 
 /**
- * Create and restore a paper trading session.
+ * Build and restore the PAPER session api object.
+ *
+ * This is the implementation half of the canonical factory. The public entry
+ * point is `createPaperSession()` in `session/paper-session-identity-seal`; it
+ * calls this function and brands the result. Calling this function directly
+ * yields a genuine but *unbranded* PAPER session, which the AI decision sink
+ * refuses — building one confers no authority and never did.
  *
  * Restoration is FAIL CLOSED: corrupt persisted state throws rather than
  * quietly starting a new 340 USD account.
  *
  * @param {PaperSessionOptions} options
  */
-export async function createPaperSession(options) {
+export async function buildPaperSessionApi(options) {
   if (options === null || typeof options !== 'object') {
     throw new ConfigError('createPaperSession requires options');
   }
@@ -129,7 +142,17 @@ export async function createPaperSession(options) {
   let restored = false;
 
   if (persist) {
+    // A journal proves this is not a new account. Starting fresh without its
+    // state would erase limits and position accounting, so refuse before any
+    // adapter can admit a trade. A truncated tail is also not recoverable.
+    const journalState = await journal.read();
+    if (journalState.skippedTail) {
+      throw new ConfigError('Paper startup refused: journal has a truncated final record; repair or reset it explicitly before trading.', { field: 'journal' });
+    }
     const loaded = await loadPaperState({ filePath: options.paths.stateFile, fs, logger });
+    if (loaded.kind === 'fresh' && journalState.events.length > 0) {
+      throw new ConfigError('Paper startup refused: state file is missing while the journal is nonempty; restore or reset both explicitly before trading.', { field: 'stateFile' });
+    }
     if (loaded.kind === 'restored') {
       account = loaded.state.account;
       daily = loaded.state.daily;
@@ -420,6 +443,28 @@ export async function createPaperSession(options) {
     },
 
     /**
+     * Reduce an existing PAPER position. This cannot open or enlarge exposure;
+     * the adapter converts whole-position and dust residuals into full closes.
+     * A realized leg updates the daily ledger while residual protection remains.
+     *
+     * @param {{ symbol: string, quantity: number, price?: number, reason?: string, market?: unknown, minNotionalUsd?: number }} input
+     */
+    async reducePosition(input) {
+      syncDailyState();
+      const normalized = normalizeSymbol(input?.symbol);
+      if (!normalized.ok) {
+        return { ok: false, reasonCode: REASON_CODE.INVALID_SYMBOL, message: normalized.message };
+      }
+      const result = await adapter.reducePosition({ ...input, symbol: normalized.value });
+      if (result.ok && result.fill) {
+        applyDaily({ realizedPnlUsd: netPnlOf(result.fill), countTrade: false });
+        await persistState();
+      }
+      await flushJournal();
+      return result;
+    },
+
+    /**
      * Update the protective levels of an open position.
      *
      * Worth noting for the ambiguity rule in the executor: moving both levels so
@@ -602,7 +647,12 @@ export async function createPaperSession(options) {
     );
   }
 
-  return Object.freeze(api);
+  // The returned object is the PAPER session api. It is NOT branded here: the
+  // brand is a capability and it must never be reachable from a second module,
+  // so `createPaperSession()` in `session/paper-session-identity-seal` — the
+  // module that owns the secret — applies it to this object and freezes the
+  // result. No external code runs between this return and that seal.
+  return api;
 }
 
 /** The uniform "strategy emitted no proposal" result. */

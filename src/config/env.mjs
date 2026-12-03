@@ -21,6 +21,8 @@ import { isAbsent, parseBoolean, parseEnum } from './parse.mjs';
 import { TRADING_MODE, isOfflineMode, isTestnetFamilyMode, resolveTradingMode } from './trading-mode.mjs';
 import { loadRiskLimits } from './risk.mjs';
 import { loadPaperConfig } from './paper.mjs';
+import { loadEngineConfig } from './engine.mjs';
+import { DEMO_REST_BASE_URL, loadDemoConfig } from './demo.mjs';
 
 /** Log verbosity levels, ordered from most to least severe. */
 export const LOG_LEVEL = Object.freeze({
@@ -104,6 +106,8 @@ export function loadConfig(env = process.env) {
     );
   }
 
+  if (tradingMode === TRADING_MODE.DEMO) loadDemoConfig(env);
+
   // Fail closed on an ambiguous TESTNET/TESTNET_ONCE configuration. Both are
   // pinned to the testnet host; a run that asked for either while the host
   // resolved to mainnet must abort rather than silently fall back to production.
@@ -120,9 +124,10 @@ export function loadConfig(env = process.env) {
     offlineMode: isOfflineMode(tradingMode),
     liveTradingAllowed,
     testnet,
-    bybitBaseUrl: testnet ? BYBIT_HOSTS.TESTNET : BYBIT_HOSTS.MAINNET,
+    bybitBaseUrl: tradingMode === TRADING_MODE.DEMO ? DEMO_REST_BASE_URL : testnet ? BYBIT_HOSTS.TESTNET : BYBIT_HOSTS.MAINNET,
     risk: loadRiskLimits(env),
     paper: loadPaperConfig(env),
+    engine: loadEngineConfig(env),
     logLevel,
     // Always false by design: the core does not read credentials.
     credentials: Object.freeze({ hasApiKey: false, hasApiSecret: false }),

@@ -717,6 +717,44 @@ export function createPaperExecutionAdapter(options) {
       }
     },
 
+    /** Reduce exposure only; a request that consumes the position uses the full-close path. */
+    async reducePosition(input) {
+      try {
+        const position = account.positions.find((candidate) => candidate.symbol === input.symbol);
+        if (!position) return { ok: false, reasonCode: REASON_CODE.NO_OPEN_POSITION, message: `No open paper position on ${input.symbol}` };
+        const requestedQuantity = Number(input.quantity);
+        if (!Number.isFinite(requestedQuantity) || requestedQuantity <= 0) return { ok: false, reasonCode: REASON_CODE.UNREPRESENTABLE_QUANTITY, message: 'Reduce-only quantity must be finite and > 0' };
+        if (requestedQuantity >= position.quantity - 1e-9) return this.closePosition(input);
+        if (!input.market && !Number.isFinite(input.price)) return { ok: false, reasonCode: REASON_CODE.MISSING_BID_ASK, message: `Refusing to reduce ${input.symbol}: no price or market snapshot` };
+        const instrument = requireInstrument(input.market);
+        let price = input.price;
+        let requestedPrice = Number.isFinite(price) ? price : null;
+        if (!Number.isFinite(price)) {
+          requestedPrice = triggerReferencePrice(input.market);
+          const priced = fillPrice(input.market, position.side, 'exit');
+          if (!priced.ok) return priced;
+          price = priced.price;
+        }
+        const sized = validateFillQuantity(requestedQuantity, instrument, /** @type {number} */ (price));
+        if (!sized.ok) return { ok: false, reasonCode: sized.reasonCode, message: sized.message };
+        if (sized.quantity >= position.quantity - 1e-9) return this.closePosition({ ...input, price, reason: input.reason ?? 'REDUCE_TO_CLOSE' });
+        const remainingQuantity = position.quantity - sized.quantity;
+        if (remainingQuantity * /** @type {number} */ (price) < (input.minNotionalUsd ?? 5)) return this.closePosition({ ...input, price, reason: input.reason ?? 'REDUCE_DUST_CLOSE' });
+        const grossPnl = closePnL(position.side, sized.quantity, position.entryPrice, /** @type {number} */ (price));
+        const entryFeeUsd = (position.entryFeeUsd ?? 0) * (sized.quantity / position.quantity);
+        const exitFeeUsd = feeModel.getExitFee({ notionalUsd: sized.quantity * /** @type {number} */ (price), price, quantity: sized.quantity, symbol: position.symbol });
+        const remainingFraction = remainingQuantity / position.quantity;
+        const timestamp = now();
+        const residual = Object.freeze({ ...position, quantity: remainingQuantity, initialMarginUsd: position.initialMarginUsd * remainingFraction, entryFeeUsd: (position.entryFeeUsd ?? 0) - entryFeeUsd, markPrice: /** @type {number} */ (price), unrealizedPnlUsd: closePnL(position.side, remainingQuantity, position.entryPrice, /** @type {number} */ (price)), updatedAt: timestamp });
+        account = recomputeAccount({ ...account, positions: Object.freeze(account.positions.map((candidate) => candidate.symbol === position.symbol ? residual : candidate)), realizedPnlUsd: account.realizedPnlUsd + grossPnl, feesUsd: account.feesUsd + exitFeeUsd, lastUpdatedAt: timestamp });
+        const fill = { symbol: position.symbol, side: position.side, quantity: sized.quantity, requestedPrice, fillPrice: price, notionalUsd: sized.quantity * price, entryPrice: position.entryPrice, grossPnlUsd: grossPnl, entryFeeUsd, exitFeeUsd, feeUsd: exitFeeUsd, netPnlUsd: grossPnl - entryFeeUsd - exitFeeUsd, timestamp };
+        emit({ eventType: 'POSITION_PARTIALLY_CLOSED', symbol: position.symbol, side: position.side, quantity: sized.quantity, price, pnl: fill.netPnlUsd, fee: exitFeeUsd, reason: input.reason ?? 'REDUCE_ONLY', metadata: { ...fill, remainingQuantity, remainingEntryFeeUsd: residual.entryFeeUsd } });
+        return { ok: true, fill, account, position: residual };
+      } catch (error) {
+        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: `Paper reducePosition failed closed: ${error instanceof Error ? error.message : String(error)}` };
+      }
+    },
+
     /**
      * Update protective levels on an open simulated position.
      *
@@ -737,13 +775,22 @@ export function createPaperExecutionAdapter(options) {
         const nextStop = input.stopLoss === undefined ? position.stopLoss : input.stopLoss;
         const nextTarget = input.takeProfit === undefined ? position.takeProfit : input.takeProfit;
 
-        // A protective level on the wrong side of entry would trigger instantly.
+        // A stop may legitimately move through entry (fee-aware break-even and
+        // trailing protection).  What matters for a modification is that it
+        // never sits through the latest mark, where it would be immediately
+        // executable.  Tightening is enforced by the plan evaluator; this
+        // low-level session API preserves its existing manual-amendment
+        // semantics. The old entry-relative test made the
+        // B1 trade plan's break-even rule impossible to execute.
         const direction = position.side === SIDE.LONG ? 1 : -1;
-        if (Number.isFinite(nextStop) && (/** @type {number} */ (nextStop) - position.entryPrice) * direction >= 0) {
+        if (
+          Number.isFinite(nextStop) &&
+          (/** @type {number} */ (nextStop) - position.markPrice) * direction >= 0
+        ) {
           return {
             ok: false,
             reasonCode: REASON_CODE.INVALID_PROTECTION_LEVEL,
-            message: `Stop loss ${nextStop} is not on the loss side of entry ${position.entryPrice} for a ${position.side}`,
+            message: `Stop loss ${nextStop} is already crossed by mark ${position.markPrice} for a ${position.side}`,
           };
         }
         if (Number.isFinite(nextTarget) && (/** @type {number} */ (nextTarget) - position.entryPrice) * direction <= 0) {

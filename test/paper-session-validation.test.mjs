@@ -257,6 +257,7 @@ test('KILL SWITCH: the runtime stop is in-memory only — a restart clears it (d
   try {
     await session.engageKillSwitch('engaged before restart');
     assert.equal(session.killSwitchState().engaged, true);
+    await session.persist();
 
     const revived = await restart();
     assert.equal(revived.killSwitchState().engaged, false, 'the engagement did not survive the restart');

@@ -194,7 +194,7 @@ test('SECURITY: the core never calls Bybit trading endpoints', () => {
   // src/telegram is the operational Telegram bot layer, not the trading core.
   const coreModules = allModules.filter((file) => {
     const rel = relative(projectRoot, file);
-    return !rel.startsWith('src/testnet/') && !rel.startsWith('src/telegram/');
+    return !rel.startsWith('src/testnet/') && !rel.startsWith('src/demo/') && !rel.startsWith('src/telegram/');
   });
 
   for (const file of coreModules) {
@@ -212,7 +212,7 @@ test('SECURITY: authenticated order endpoints exist only inside the testnet laye
   // quietly reintroducing one.
   for (const file of allModules) {
     const rel = relative(projectRoot, file);
-    if (rel.startsWith('src/testnet/')) continue;
+    if (rel.startsWith('src/testnet/') || rel.startsWith('src/demo/')) continue;
     if (rel.startsWith('src/telegram/')) continue;
     const text = source(file);
     for (const endpoint of ['/v5/order/create', '/v5/order/cancel', '/v5/order/amend']) {
@@ -352,6 +352,13 @@ test('SECURITY: only the storage layer writes files, and never inside the tradin
   const allowedStorageModules = [
     'src/state/jsonl-file.mjs',
     'src/ai/coordination/control-store.mjs',
+    // Codex CLI adapter (added for the owner's subscription-backed Codex
+    // provider). It is the one module that starts a child process: `codex exec`
+    // needs a process, a throwaway temp workspace and a schema file. The
+    // exception is narrow and is compensated immediately below: the module may
+    // not import any trading, execution, session, risk or state module, and it
+    // performs no network I/O of its own.
+    'src/providers/codex/codex-cli-transport.mjs',
   ];
   const banned = ['writeFileSync', 'appendFileSync', 'child_process', 'execSync', 'spawnSync'];
 
@@ -399,6 +406,46 @@ test('SECURITY: only the storage layer writes files, and never inside the tradin
       );
     }
   }
+
+  // Compensating constraint for the Codex CLI adapter exception above: the only
+  // module allowed to spawn a process must stay outside the trading boundary and
+  // must not reach the network itself.
+  const codexTransport = 'src/providers/codex/codex-cli-transport.mjs';
+  const forbiddenForCodexTransport = [
+    '../risk/',
+    '../execution/',
+    '../session/',
+    '../reconciliation/',
+    '../state/',
+    '../telegram/',
+    '../adapters/bybit/',
+    '../testnet/',
+    '../domain/',
+  ];
+  for (const spec of importSpecifiers(resolve(projectRoot, codexTransport))) {
+    for (const prefix of forbiddenForCodexTransport) {
+      assert.ok(
+        !spec.includes(prefix),
+        `${codexTransport} must not import ${spec} — a model process cannot sit on a trading path`,
+      );
+    }
+    assert.ok(!spec.includes('node:http'), `${codexTransport} must not open HTTP itself`);
+    assert.ok(!spec.includes('node:https'), `${codexTransport} must not open HTTPS itself`);
+  }
+  const codexSource = source(resolve(projectRoot, codexTransport));
+  // Comments in that module name the variables it *drops*, so strip comments
+  // before asserting that the code itself never handles a credential.
+  const codexCode = codexSource
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('//'))
+    .join('\n');
+  assert.ok(!/\bfetch\s*\(/.test(codexCode), `${codexTransport} must not call fetch`);
+  // No credential parameter or key lookup: the adapter cannot be handed one, and
+  // it cannot read one. (A redaction regex for stderr noise is allowed and is
+  // asserted separately in test/codex-cli-transport.test.mjs.)
+  assert.ok(!/\bapiKey\b/.test(codexCode), `${codexTransport} must not accept or hold a credential`);
+  assert.ok(codexSource.includes('shell: false'), `${codexTransport} must spawn without a shell`);
 });
 
 test('SECURITY: the paper execution layer cannot import a Bybit write client', () => {
@@ -429,7 +476,7 @@ test('SECURITY: the paper execution layer cannot import a Bybit write client', (
     }
     // The forbidden write operations may only be *named* in the module that
     // declares them as forbidden.
-    if (!rel.endsWith('execution-adapter.mjs')) {
+    if (!rel.endsWith('execution-adapter.mjs') && !rel.endsWith('demo-adapter.mjs')) {
       for (const operation of [
         'createOrder',
         'batchCreateOrders',
@@ -508,8 +555,10 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/adapters/bybit/rest-market-data-adapter.mjs',
     'src/adapters/bybit/websocket-client.mjs',
     'src/ai/ai-provider.mjs',
+    'src/ai/auditor/auditor.mjs',
     'src/ai/analysis-schema.mjs',
     'src/ai/context-builder.mjs',
+    'src/ai/controlled-demo-trader.mjs',
     'src/ai/coordination/control-store.mjs',
     'src/ai/coordination/generation-guard.mjs',
     'src/ai/coordination/release-state.mjs',
@@ -520,6 +569,23 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/ai/mock-provider.mjs',
     'src/ai/operation-profiles.mjs',
     'src/ai/model-resolver.mjs',
+    'src/ai/paper-decision-sink.mjs',
+    // AI Trader (Stage B1, docs/ai-trader-v3/ARCHITECTURE.md §3, §5): the
+    // decision contract, the deterministic trade-plan evaluators, the compact
+    // context builder, the prompt assembler and the single provider seam. None
+    // of them imports execution, session, risk or an exchange adapter — the
+    // boundary checks below are what hold that.
+    'src/ai/engine-budget.mjs',
+    'src/ai/indicators.mjs',
+    'src/ai/scripted-trader.mjs',
+    'src/ai/trade-plan.mjs',
+    'src/ai/trader-contract.mjs',
+    'src/ai/trader-context.mjs',
+    'src/ai/trader-decision-service.mjs',
+    'src/ai/trader-prompt.mjs',
+    // PAPER-only deterministic orchestrator. It is intentionally the one AI
+    // module allowed to reach the session/Risk-Engine admission seam.
+    'src/ai/trading-engine.mjs',
     'src/config/ai-model-registry.mjs',
 
     'src/ai/prompts.mjs',
@@ -557,7 +623,9 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/config/ai-release-schema.mjs',
     'src/config/ai-runtime.mjs',
     'src/config/ai.mjs',
+    'src/config/codex.mjs',
     'src/config/config-error.mjs',
+    'src/config/engine.mjs',
     'src/config/env.mjs',
     'src/config/jcs.mjs',
     'src/config/live.mjs',
@@ -606,6 +674,7 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/market/normalize.mjs',
     'src/market/rest-market-data-adapter.mjs',
     'src/market/static-market-data-adapter.mjs',
+    'src/market/top-universe.mjs',
     'src/market-data/events.mjs',
     'src/market-data/index.mjs',
     'src/market-data/market-data-service.mjs',
@@ -619,6 +688,9 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/normalizers/index.mjs',
     'src/providers/deepseek/deepseek-provider.mjs',
     'src/providers/deepseek/index.mjs',
+    'src/providers/codex/codex-cli-transport.mjs',
+    'src/providers/codex/codex-provider.mjs',
+    'src/providers/codex/index.mjs',
     'src/reconciliation/duplicate-guard.mjs',
     'src/reconciliation/failure-policy.mjs',
     'src/reconciliation/idempotency.mjs',
@@ -638,6 +710,8 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/safety/live-gate.mjs',
     'src/session/index.mjs',
     'src/session/live-session.mjs',
+    'src/session/paper-session-identity-seal.mjs',
+    'src/session/paper-session-identity.mjs',
     'src/session/paper-session.mjs',
     'src/session/recovery-session.mjs',
     'src/session/testnet-bootstrap.mjs',
@@ -688,8 +762,133 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/util/logger.mjs',
   ].sort();
 
+  expected.push('src/config/demo.mjs', 'src/demo/endpoints.mjs', 'src/demo/rest-client.mjs', 'src/execution/demo-adapter.mjs', 'src/session/demo-session-v2.mjs');
+  expected.sort();
   assert.deepEqual(inventory, expected, 'the src module set changed — review for boundary violations');
 });
+
+test('SECURITY: the PAPER session identity has no minter — branding is module-private to the seal', async () => {
+  // R3-1 residual, second round. Two designs failed review:
+  //   1. `mintPaperSessionIdentity()` was exported by the identity module — review
+  //      imported it, branded `{ mode: 'PAPER', submit() {} }`, built the sink
+  //      around the fake and got one real submission;
+  //   2. the same minter was moved to a "capability" module and fenced with a
+  //      call-frame check — review defeated that with `Error.prepareStackTrace`
+  //      and with any module whose *path* merely ends in
+  //      `/session/paper-session.mjs` and exports `createPaperSession`.
+  // The brand secret and the function that applies it are now module-private to
+  // `paper-session-identity-seal.mjs`, whose only public entry point is the
+  // factory itself: there is no minter left to import and no guard left to spoof.
+  //
+  // This is the textual half of the boundary. The behavioural half is the runtime
+  // capability probe spawned by `test/paper-decision-sink.test.mjs` ('R3-1
+  // residual: no reachable export can forge a sink-accepted PAPER session'), which
+  // imports every module under `src/`, calls every export with a fake session,
+  // spoofs `Error.prepareStackTrace`, mimics the factory path and asserts the sink
+  // still refuses the fake with zero `submit()` calls.
+  const identityModule = 'src/session/paper-session-identity.mjs';
+  const sealModule = 'src/session/paper-session-identity-seal.mjs';
+  const factory = 'src/session/paper-session.mjs';
+
+  // 1. The identity module is verification only: no brand state at all.
+  const identitySource = source(resolve(projectRoot, identityModule));
+  for (const forbidden of ['Symbol(', 'WeakSet', 'WeakMap', 'defineProperty', 'Object.freeze']) {
+    assert.ok(!identitySource.includes(forbidden), `${identityModule} must not hold brand state (${forbidden})`);
+  }
+  assert.deepEqual(
+    [...new Set(importSpecifiers(resolve(projectRoot, identityModule)))].sort(),
+    ['../config/config-error.mjs', './paper-session-identity-seal.mjs'],
+    'the identity module verifies through the seal module and nothing else',
+  );
+  assert.deepEqual(
+    Object.keys(await import('../src/session/paper-session-identity.mjs')).sort(),
+    ['assertCanonicalPaperSession', 'describePaperSessionCandidate', 'isCanonicalPaperSession'],
+    'the identity surface is verification only',
+  );
+
+  // 2. Exactly one module defines the brand, and it is the seal.
+  const brandOwners = allModules
+    .map((file) => relative(projectRoot, file))
+    .filter((rel) => source(resolve(projectRoot, rel)).includes("Symbol('tradingbot.paper-session.identity')"));
+  assert.deepEqual(brandOwners, [sealModule], 'the brand secret exists in one module only');
+
+  // 3. The seal exports no minter: its whole surface is the factory entry point
+  //    (which brands only the object the PAPER implementation just built) and the
+  //    verification primitive. It carries no static trading dependency.
+  assert.deepEqual(
+    Object.keys(await import('../src/session/paper-session-identity-seal.mjs')).sort(),
+    ['createPaperSession', 'isBrandedPaperSession'],
+    'the seal module exports the factory entry point and the verification primitive only',
+  );
+  assert.deepEqual(
+    [...new Set(importSpecifiers(resolve(projectRoot, sealModule)))].sort(),
+    ['../config/config-error.mjs', './paper-session.mjs'],
+    'the seal reaches the PAPER implementation lazily and statically imports only the config error type',
+  );
+  assert.ok(
+    /import\('\.\/paper-session\.mjs'\)/.test(source(resolve(projectRoot, sealModule))),
+    'the implementation is reached through a lazy import, so importing the identity surface never links the trading graph',
+  );
+
+  // 4. Nothing else imports the seal, and the old capability module is gone.
+  const sealImporters = allModules
+    .map((file) => relative(projectRoot, file))
+    .filter((rel) => importSpecifiers(resolve(projectRoot, rel)).some((spec) => spec.endsWith('paper-session-identity-seal.mjs')));
+  assert.deepEqual(sealImporters.sort(), [identityModule, factory], 'only the verification surface and the factory reference the seal');
+  for (const file of allModules) {
+    const rel = relative(projectRoot, file);
+    assert.ok(!rel.includes('paper-session-identity-capability'), `${rel}: the capability module must stay deleted`);
+    assert.ok(
+      !source(file).includes('mintPaperSessionIdentity'),
+      `${rel} must not reference a PAPER session minter — there is none`,
+    );
+  }
+
+  // 5. The factory module re-exports the seal's entry point instead of defining
+  //    a second one, so the public module name keeps working with one binding.
+  const factorySource = source(resolve(projectRoot, factory));
+  assert.ok(
+    factorySource.includes("export { createPaperSession } from './paper-session-identity-seal.mjs';"),
+    'the factory module re-exports the canonical entry point from the seal',
+  );
+  assert.ok(
+    !/(?:export\s+)?(?:async\s+)?function\s+createPaperSession\s*\(/.test(factorySource),
+    'the factory module must not define a second createPaperSession — one binding, one brand',
+  );
+
+  // 6. The AI path verifies the brand; it must not be able to build or brand a
+  //    session (the factory would pull the execution layer into the AI graph).
+  const sinkRel = 'src/ai/paper-decision-sink.mjs';
+  const forbiddenForSink = [
+    '../session/paper-session-identity-seal.mjs',
+    '../session/paper-session-identity-capability.mjs',
+    '../session/paper-session.mjs',
+    '../session/index.mjs',
+    '../session/trading-session.mjs',
+    '../session/testnet-session.mjs',
+    '../risk/',
+    '../execution/',
+    '../reconciliation/',
+    '../state/',
+    '../telegram/',
+    '../adapters/bybit/',
+    '../testnet/',
+  ];
+  const sinkSpecs = importSpecifiers(resolve(projectRoot, sinkRel));
+  assert.ok(
+    sinkSpecs.includes('../session/paper-session-identity.mjs'),
+    'the sink verifies the PAPER session identity',
+  );
+  for (const spec of sinkSpecs) {
+    for (const prefix of forbiddenForSink) {
+      assert.ok(
+        !spec.startsWith(prefix),
+        `${sinkRel} must not import ${spec} — the AI path stays outside the trading boundary`,
+      );
+    }
+  }
+});
+
 test('SECURITY: every documented env variable is actually read by the config layer', () => {
   // A documented-but-unread variable is worse than a missing one: the operator
   // sets it, sees no error, and silently gets a default. This test ties

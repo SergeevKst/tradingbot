@@ -56,7 +56,7 @@ export const AI_SYSTEM_PROMPT = Object.freeze(
  * @param {unknown} value
  * @param {string} path
  */
-function assertNoSecretFields(value, path = '$') {
+export function assertNoSecretFields(value, path = '$') {
   if (value === null || typeof value !== 'object') return;
   if (Array.isArray(value)) {
     value.forEach((item, index) => assertNoSecretFields(item, `${path}[${index}]`));

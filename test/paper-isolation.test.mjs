@@ -210,6 +210,8 @@ test('ISOLATION: no adapter method is a shell around an exchange call', () => {
     'modifyPositionProtection',
     'onMarketUpdate',
     'openPosition',
+    // PAPER-only reduce-only primitive used by deterministic trade-plan execution.
+    'reducePosition',
     'setAccount',
     'snapshot',
   ]);
