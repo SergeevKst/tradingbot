@@ -199,10 +199,11 @@ export const TRADER_PROVIDER_DEFAULTS = Object.freeze({
  * it. A deployment that ships without these variables makes no AI calls at all.
  *
  * @param {Record<string, string | undefined>} [env]
- * @returns {Readonly<{ enabled: boolean, model: string, contextMaxBytes: number, maxCallsPerHour: number, timeoutMs: number }>}
+ * @returns {Readonly<{ enabled: boolean, command: string, model: string, contextMaxBytes: number, maxCallsPerHour: number, timeoutMs: number, childEnv: Record<string, string> }>}
  */
 export function loadTraderProviderConfig(env = process.env) {
   const enabled = parseBoolean(env?.AI_TRADER_ENABLED, { field: 'AI_TRADER_ENABLED', fallback: false });
+  const command = 'codex';
   const model = isAbsent(env?.AI_TRADER_MODEL) ? TRADER_PROVIDER_DEFAULTS.model : String(env.AI_TRADER_MODEL).trim();
   if (!CODEX_KNOWN_MODELS.includes(model)) {
     throw new ConfigError(`AI_TRADER_MODEL must be one of the reviewed models (${CODEX_KNOWN_MODELS.join(', ')})`, {
@@ -228,5 +229,5 @@ export function loadTraderProviderConfig(env = process.env) {
     exclusiveMin: 0,
     integer: true,
   });
-  return Object.freeze({ enabled, model, contextMaxBytes, maxCallsPerHour, timeoutMs });
+  return Object.freeze({ enabled, command, model, contextMaxBytes, maxCallsPerHour, timeoutMs, childEnv: Object.freeze(buildCodexChildEnv(env)) });
 }

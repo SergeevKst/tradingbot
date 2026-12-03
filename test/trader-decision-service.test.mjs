@@ -743,6 +743,7 @@ test('TRADER CONFIG: the trader provider is disabled by default and pinned to th
   assert.equal(defaults.model, CODEX_ROUTINE_MODEL);
   assert.equal(defaults.contextMaxBytes, 16 * 1024);
   assert.equal(defaults.maxCallsPerHour, 6);
+  assert.equal(defaults.command, 'codex');
 
   // The seam's defaults and the loader's defaults must agree: a service built
   // without explicit options must enforce the limits the deployment documents.
@@ -762,6 +763,9 @@ test('TRADER CONFIG: the trader provider is disabled by default and pinned to th
   assert.equal(enabled.contextMaxBytes, 8192);
   assert.equal(enabled.maxCallsPerHour, 3);
   assert.equal(enabled.timeoutMs, 45000);
+
+  const childEnv = loadTraderProviderConfig({ PATH: '/safe/bin', BYBIT_DEMO_API_KEY: 'must-not-leak' }).childEnv;
+  assert.deepEqual(childEnv, { PATH: '/safe/bin' });
 
   assert.throws(() => loadTraderProviderConfig({ AI_TRADER_MODEL: 'gpt-9-imaginary' }), /reviewed models/);
   assert.throws(() => loadTraderProviderConfig({ AI_TRADER_ENABLED: 'sometimes' }), /AI_TRADER_ENABLED/);
