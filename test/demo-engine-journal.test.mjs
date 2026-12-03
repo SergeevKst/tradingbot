@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
-import { createDemoSession, deriveDailyRealizedPnlFromJournal, replayDemoVirtualAccount } from '../src/session/demo-session-v2.mjs';
+import { buildDemoVirtualLedger, createDemoSession, deriveDailyRealizedPnlFromJournal, replayDemoVirtualAccount } from '../src/session/demo-session-v2.mjs';
 
 test('DEMO realized daily PnL is derived from current-day canonical journal fills', () => {
   const now = Date.parse('2026-01-02T12:00:00.000Z');
@@ -25,6 +25,20 @@ test('DEMO virtual PnL and high-water mark replay identically after restart from
   const afterRestart = replayDemoVirtualAccount(JSON.parse(JSON.stringify(journal)), timestamp);
   assert.deepEqual(beforeRestart, { dailyRealizedPnlUsd: 10, peakEquityUsd: 310 });
   assert.deepEqual(afterRestart, beforeRestart);
+});
+
+test('DEMO exchange virtual ledger accumulates multi-fill fees, funding, unrealized PnL and resets UTC daily counters', () => {
+  const ledger = buildDemoVirtualLedger({
+    timestamp: Date.parse('2026-01-02T00:00:01.000Z'),
+    executions: [
+      { execId: 'entry', execTime: '2026-01-01T23:59:00.000Z', execPnl: '0', execFee: '0.10', execQty: '0.001', execType: 'Trade', isMaker: '0' },
+      { execId: 'close-a', execTime: '2026-01-02T00:00:00.000Z', execPnl: '2.0', execFee: '0.20', execQty: '0.001', execType: 'Trade', isMaker: '0' },
+      { execId: 'close-a', execTime: '2026-01-02T00:00:00.000Z', execPnl: '2.0', execFee: '0.20', execQty: '0.001', execType: 'Trade', isMaker: '0' },
+    ],
+    funding: [{ id: 'funding', transactionTime: '2026-01-02T00:00:01.000Z', change: '-0.05' }],
+    positions: [{ unrealizedPnlUsd: 1.25 }],
+  });
+  assert.deepEqual(ledger, { equityUsd: 302.9, availableBalanceUsd: 302.9, realizedPnlUsd: 2, unrealizedPnlUsd: 1.25, feesUsd: 0.30000000000000004, fundingUsd: -0.05, dailyRealizedPnlUsd: 1.75, tradesToday: 0, peakEquityUsd: 302.9 });
 });
 
 test('DEMO engine journals an entry reservation before submit and releases it when the kill switch races', async () => {

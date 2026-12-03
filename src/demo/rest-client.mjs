@@ -41,6 +41,8 @@ export function createBybitDemoRestClient(options = {}) {
     cancelAllOrders: ({ symbol }) => request(DEMO_PATHS.orderCancelAll, { method: 'POST', body: { category, symbol } }),
     getPositions: (params = {}) => request(DEMO_PATHS.positionList, { params: { category, ...params } }),
     getOpenOrders: (params = {}) => request(DEMO_PATHS.orderRealtime, { params: { category, ...params } }),
+    getExecutions: (params = {}) => request(DEMO_PATHS.executionList, { params: { category, ...params } }),
+    getTransactionLog: (params = {}) => request(DEMO_PATHS.transactionLog, { params: { category, ...params } }),
     getWalletBalance: (params = {}) => request(DEMO_PATHS.walletBalance, { params: { accountType: 'UNIFIED', ...params } }),
     getServerTime: () => request(DEMO_PATHS.serverTime),
     setTradingStop: (body) => request(DEMO_PATHS.tradingStop, { method: 'POST', body: { category, ...body } }),

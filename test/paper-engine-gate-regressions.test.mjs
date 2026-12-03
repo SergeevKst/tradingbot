@@ -46,6 +46,13 @@ test('GATE M2: duplicate AI_DECISION_CALL decision identities count once during 
   assert.deepEqual(replayEngineBudget([event, structuredClone(event)], NOW), { hourlyCalls: 1, dailyCalls: 1, dailyCost: 5 });
 });
 
+test('ENGINE BUDGET: hourly window slides and daily counter resets at UTC midnight without restart', () => {
+  const event = { eventType: JOURNAL_EVENT.AI_DECISION_CALL, timestamp: '2026-01-01T23:30:00.000Z', metadata: { decision_id: 'windowed', cost: { spent: true, input: 2, output: 3 } } };
+  assert.deepEqual(replayEngineBudget([event], Date.parse('2026-01-01T23:45:00.000Z')), { hourlyCalls: 1, dailyCalls: 1, dailyCost: 5 });
+  assert.deepEqual(replayEngineBudget([event], Date.parse('2026-01-02T00:01:00.000Z')), { hourlyCalls: 1, dailyCalls: 0, dailyCost: 0 });
+  assert.deepEqual(replayEngineBudget([event], Date.parse('2026-01-02T00:31:00.000Z')), { hourlyCalls: 0, dailyCalls: 0, dailyCost: 0 });
+});
+
 test('GATE M3: failed protection, reduction and close stay pending and retry after an explicit refusal', async () => {
   for (const [method, expected] of [['protect', 'protect'], ['reduce', 'reduce'], ['close', 'close']]) {
     const { engine, calls } = mechanicalEngine(method, [{ ok: false }, { ok: true }]);

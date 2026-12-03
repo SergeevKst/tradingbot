@@ -3,6 +3,7 @@ import { DEMO_BUDGET_USD, DEMO_REST_BASE_URL, DEMO_SYMBOL } from '../config/demo
 import { REASON_CODE } from '../domain/reason-code.mjs';
 import { assertExecutionAdapter } from './execution-adapter.mjs';
 import { createJournalEvent, JOURNAL_EVENT } from '../state/journal.mjs';
+import { createClientOrderId, createIdempotencyKey } from '../reconciliation/idempotency.mjs';
 
 const RECONCILE_ATTEMPTS = 3;
 
@@ -80,6 +81,28 @@ export function createDemoExecutionAdapter(options) {
     return { ok: true, event };
   }
 
+  async function findOrderByLinkId(symbol, orderLinkId) {
+    if (typeof client.getOpenOrders !== 'function') return null;
+    let latest = null;
+    for (let attempt = 0; attempt < RECONCILE_ATTEMPTS; attempt += 1) {
+      const result = await client.getOpenOrders({ symbol, orderLinkId });
+      latest = (result?.list ?? []).find((item) => item.orderLinkId === orderLinkId) ?? null;
+      if (latest) return latest;
+      if (attempt + 1 < RECONCILE_ATTEMPTS) await sleep(50 * (2 ** attempt));
+    }
+    return latest;
+  }
+
+  async function readVirtualLedger() {
+    if (typeof client.getExecutions !== 'function' || typeof client.getTransactionLog !== 'function') return null;
+    const [executionResult, fundingResult, rawAccount] = await Promise.all([
+      client.getExecutions({ symbol: DEMO_SYMBOL }), client.getTransactionLog({ accountType: 'UNIFIED', category: 'linear' }), accountProvider(),
+    ]);
+    const { buildDemoVirtualLedger } = await import('../session/demo-session-v2.mjs');
+    const funding = (fundingResult?.list ?? []).filter((record) => /funding/i.test(String(record?.type ?? record?.transactionType ?? '')));
+    return buildDemoVirtualLedger({ executions: executionResult?.list ?? [], funding, positions: (rawAccount?.positions ?? []).map(normalizeDemoPosition).filter(Boolean) });
+  }
+
   function matchesProtection(positionValue, requestedValue) {
     if (requestedValue == null) return true;
     const actual = Number(positionValue);
@@ -93,16 +116,21 @@ export function createDemoExecutionAdapter(options) {
     async openPosition({ proposal, riskResult }) {
       const denied = admit(proposal, riskResult);
       if (denied) return denied;
-      const body = { symbol: proposal.symbol, side: proposal.side === 'LONG' ? 'Buy' : 'Sell', orderType: 'Market', qty: String(riskResult.estimatedQuantity), timeInForce: 'IOC', positionIdx: 0, reduceOnly: false, takeProfit: String(proposal.takeProfitPrice), stopLoss: String(proposal.stopLossPrice), tpslMode: 'Full', tpOrderType: 'Market', slOrderType: 'Market' };
+      const orderLinkId = createClientOrderId(createIdempotencyKey({ strategyId: proposal.strategyId, intentId: proposal.intentId ?? proposal.strategyId, symbol: proposal.symbol, side: proposal.side, type: 'MARKET', quantity: riskResult.estimatedQuantity, stopLossPrice: proposal.stopLossPrice, takeProfitPrice: proposal.takeProfitPrice }));
+      const body = { symbol: proposal.symbol, side: proposal.side === 'LONG' ? 'Buy' : 'Sell', orderType: 'Market', qty: String(riskResult.estimatedQuantity), timeInForce: 'IOC', positionIdx: 0, reduceOnly: false, orderLinkId, takeProfit: String(proposal.takeProfitPrice), stopLoss: String(proposal.stopLossPrice), tpslMode: 'Full', tpOrderType: 'Market', slOrderType: 'Market' };
       try {
         const order = await client.placeOrder(body);
+        const exchangeOrder = await findOrderByLinkId(proposal.symbol, orderLinkId);
+        if (exchangeOrder && (!['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus) || Number(exchangeOrder.cumExecQty) <= 0 || Number(exchangeOrder.avgPrice) <= 0)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry fill was not confirmed by exchange quantity and average price.', order, orderLinkId };
         const confirmed = await position(proposal.symbol);
-        if (!confirmed) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry outcome is ambiguous; exchange position was not confirmed and was not resent.', order };
-        return { ok: true, order, position: confirmed, protection: { takeProfit: proposal.takeProfitPrice, stopLoss: proposal.stopLossPrice, exchangeSide: true } };
+        if (!confirmed) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry outcome is ambiguous; exchange position was not confirmed and was not resent.', order, orderLinkId };
+        if (exchangeOrder && (!matchesProtection(confirmed.stopLoss, proposal.stopLossPrice) || !matchesProtection(confirmed.takeProfit, proposal.takeProfitPrice))) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry protection was not confirmed by exchange read-back.', order, orderLinkId, position: confirmed };
+        return { ok: true, order, orderLinkId, fill: exchangeOrder ? { averagePrice: Number(exchangeOrder.avgPrice), cumulativeExecutedQty: Number(exchangeOrder.cumExecQty) } : null, position: confirmed, protection: { takeProfit: proposal.takeProfitPrice, stopLoss: proposal.stopLossPrice, exchangeSide: true } };
       } catch {
+        const exchangeOrder = await findOrderByLinkId(proposal.symbol, orderLinkId).catch(() => null);
         const confirmed = await position(proposal.symbol).catch(() => null);
-        if (confirmed) return { ok: true, order: null, position: confirmed, reconciled: true, protection: { takeProfit: proposal.takeProfitPrice, stopLoss: proposal.stopLossPrice, exchangeSide: true } };
-        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry outcome is unknown; reconcile before a new entry.' };
+        if (confirmed && exchangeOrder && ['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus) && Number(exchangeOrder.cumExecQty) > 0 && Number(exchangeOrder.avgPrice) > 0) return { ok: true, order: exchangeOrder, orderLinkId, fill: { averagePrice: Number(exchangeOrder.avgPrice), cumulativeExecutedQty: Number(exchangeOrder.cumExecQty) }, position: confirmed, reconciled: true, protection: { takeProfit: proposal.takeProfitPrice, stopLoss: proposal.stopLossPrice, exchangeSide: true } };
+        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry outcome is unknown; reconciled by orderLinkId and was not resent.', orderLinkId };
       }
     },
     async reducePosition({ symbol, quantity, side }) {
@@ -129,6 +157,7 @@ export function createDemoExecutionAdapter(options) {
     getAccountState: async () => accountProvider(),
     getPosition: async (symbol) => position(symbol),
     getOpenPositions: async () => (await accountProvider()).positions.map(normalizeDemoPosition).filter((item) => item !== null),
+    getVirtualLedger: readVirtualLedger,
     onMarketUpdate: async () => ({ closed: [], updated: 0, errors: [] }),
   };
   return assertExecutionAdapter(Object.freeze(adapter));

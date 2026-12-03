@@ -6,7 +6,7 @@ function finite(value) { return typeof value === 'number' && Number.isFinite(val
 /** Fold only actually-spent decision calls. Locally refused estimates remain observable but never consume budget. */
 export function replayEngineBudget(events, now = Date.now()) {
   const hourAgo = now - 3_600_000;
-  const dayAgo = now - 86_400_000;
+  const utcDay = new Date(now).toISOString().slice(0, 10);
   const attempts = [];
   const seenDecisionIds = new Set();
   for (const event of events ?? []) {
@@ -26,8 +26,8 @@ export function replayEngineBudget(events, now = Date.now()) {
   }
   return Object.freeze({
     hourlyCalls: attempts.filter((entry) => entry.at >= hourAgo).length,
-    dailyCalls: attempts.filter((entry) => entry.at >= dayAgo).length,
-    dailyCost: attempts.filter((entry) => entry.at >= dayAgo).reduce((sum, entry) => sum + entry.cost, 0),
+    dailyCalls: attempts.filter((entry) => new Date(entry.at).toISOString().slice(0, 10) === utcDay).length,
+    dailyCost: attempts.filter((entry) => new Date(entry.at).toISOString().slice(0, 10) === utcDay).reduce((sum, entry) => sum + entry.cost, 0),
   });
 }
 

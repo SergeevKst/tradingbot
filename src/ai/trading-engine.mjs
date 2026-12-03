@@ -184,6 +184,14 @@ export function createTradingEngine(options) {
   async function askTrader(snapshots, position = null, update = false, eventOnly = false) {
     let context;
     try {
+      // Re-fold durable spend before every admission. This makes the hourly
+      // sliding window and the UTC-day window reopen while the process stays
+      // alive rather than only after a restart.
+      if (journal?.read) {
+        const replay = await journal.read();
+        if (replay?.skippedTail) throw new ConfigError('Trading engine budget refresh refused: journal has a truncated final record.', { field: 'journal' });
+        budget = replayEngineBudget(replay?.events ?? [], now());
+      }
       const refusal = budgetRefusal(budget, options.budget);
       if (refusal !== null) {
         await record(JOURNAL_EVENT.AI_DECISION_CALL, null, refusal, { cost: { estimated: true, spent: false, input: 0, output: 0, unit: 'tokens' }, status: refusal });

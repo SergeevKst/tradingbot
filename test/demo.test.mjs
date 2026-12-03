@@ -87,7 +87,7 @@ test('DEMO mock lifecycle: open → protect → modify → partial → full → 
 
   const opened = await adapter.openPosition({ proposal, riskResult: { approved: true, estimatedQuantity: 2 } });
   assert.equal(opened.ok, true);
-  assert.deepEqual(calls[0].body, { symbol: 'BTCUSDT', side: 'Buy', orderType: 'Market', qty: '2', timeInForce: 'IOC', positionIdx: 0, reduceOnly: false, takeProfit: '104', stopLoss: '99', tpslMode: 'Full', tpOrderType: 'Market', slOrderType: 'Market' });
+  assert.deepEqual(calls[0].body, { symbol: 'BTCUSDT', side: 'Buy', orderType: 'Market', qty: '2', timeInForce: 'IOC', positionIdx: 0, reduceOnly: false, orderLinkId: 'idem-a1fd614135bc17cb20903b0d', takeProfit: '104', stopLoss: '99', tpslMode: 'Full', tpOrderType: 'Market', slOrderType: 'Market' });
 
   assert.equal((await adapter.modifyPositionProtection({ symbol: 'BTCUSDT', stopLoss: 100, takeProfit: 105 })).ok, true);
   assert.equal(calls[1].kind, 'protection');
