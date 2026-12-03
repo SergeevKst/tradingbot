@@ -49,6 +49,23 @@ export function createDemoKillSwitchRefresh({ session, killSwitchFile, exists = 
   };
 }
 
+/** Keep servicing symbols executable until a successful read proves them FLAT. */
+export function createDemoPositionAwareAllowlistProvider({ getScannedUniverse, getOpenPositions, startupPositionSymbols = [] }) {
+  const protectedSymbols = new Set(startupPositionSymbols.filter((symbol) => typeof symbol === 'string'));
+  return async () => {
+    try {
+      const openSymbols = new Set((await getOpenPositions())
+        .filter((position) => Number(position?.size) > 0 && typeof position.symbol === 'string')
+        .map((position) => position.symbol));
+      for (const symbol of protectedSymbols) if (!openSymbols.has(symbol)) protectedSymbols.delete(symbol);
+      for (const symbol of openSymbols) protectedSymbols.add(symbol);
+    } catch {
+      // Preserve the last confirmed open set if a reconciliation read fails.
+    }
+    return [...new Set([...(getScannedUniverse() ?? []), ...protectedSymbols])];
+  };
+}
+
 async function bounded(step, operation) {
   let timer;
   try {
@@ -106,15 +123,21 @@ export async function runDemoLoop(dependencies = {}) {
       heartbeatFile: 'data/paper/ops-heartbeat.json',
     });
     // The execution whitelist follows the universe the loop actually scans,
-    // plus every symbol holding a position at startup: leaving TOP-N must
-    // never strand an open position (SL/TP management and close stay allowed).
+    // plus every symbol whose latest reconciliation shows it open. A displaced
+    // symbol remains protected until a later read proves it FLAT.
     let scannedUniverse = [DEMO_SYMBOL];
     const startupPositionSymbols = openPositions.map((position) => position.symbol).filter((symbol) => typeof symbol === 'string');
+    const getOpenPositions = async () => (await bounded('account position reconciliation', () => client.getPositions(SCOPE))).list ?? [];
+    const symbolAllowlistProvider = createDemoPositionAwareAllowlistProvider({
+      getScannedUniverse: () => scannedUniverse,
+      getOpenPositions,
+      startupPositionSymbols,
+    });
     const session = await createDemoSession({ adapter: createDemoExecutionAdapter({
       demo: true, client,
-      accountProvider: async () => ({ positions: (await bounded('account position reconciliation', () => client.getPositions(SCOPE))).list ?? [] }),
+      accountProvider: async () => ({ positions: await getOpenPositions() }),
       journal, killSwitch,
-      symbolAllowlistProvider: async () => [...new Set([...scannedUniverse, ...startupPositionSymbols])],
+      symbolAllowlistProvider,
     }), riskConfig: config.risk, journal, stateFile, killSwitch });
     const refreshKillSwitch = createDemoKillSwitchRefresh({ session, killSwitchFile: config.engine.killSwitchFile, exists: dependencies.exists });
     const providerConfig = (dependencies.loadTraderProviderConfig ?? loadTraderProviderConfig)();
@@ -148,6 +171,7 @@ export async function runDemoLoop(dependencies = {}) {
         trace('market_data_fetch_start');
         const scanned = await marketData.getSnapshots();
         scannedUniverse = scanned.map((snapshot) => snapshot.symbol);
+        await symbolAllowlistProvider();
         trace('market_data_fetch_end', { symbols: scannedUniverse.length });
         return scanned;
       },

@@ -91,12 +91,10 @@ export function createDemoExecutionAdapter(options) {
   const killSwitch = options.killSwitch;
   const protectionTickSize = options.protectionTickSize ?? 0.1;
   // Demo-ops v1 (goal 2): the executable symbol set is DEMO_SYMBOL plus an
-  // operator-supplied allowlist, which may be a function (re-evaluated per
-  // admission) so a position can always be closed even after its symbol leaves
-  // the refreshed TOP-N universe. Default is BTCUSDT ONLY — every existing call
-  // site and test keeps the historical single-symbol whitelist. Widening this
-  // never widens the risk limits: DEMO_BUDGET_USD total notional and the Risk
-  // Engine's per-symbol cap still bound every entry.
+  // operator-supplied allowlist. In the Demo loop, that provider retains every
+  // live position through TOP-N displacement. Default entries remain
+  // BTCUSDT-only; widening never changes DEMO_BUDGET_USD or the Risk Engine's
+  // per-symbol cap.
   const staticSymbols = new Set([DEMO_SYMBOL]);
   for (const symbol of Array.isArray(options.symbolAllowlist) ? options.symbolAllowlist : []) {
     if (typeof symbol === 'string' && /^[A-Z0-9]{2,20}$/.test(symbol.trim().toUpperCase())) staticSymbols.add(symbol.trim().toUpperCase());
@@ -106,12 +104,13 @@ export function createDemoExecutionAdapter(options) {
   }
   const allowlistProvider = typeof options.symbolAllowlistProvider === 'function' ? options.symbolAllowlistProvider : null;
   async function allowedSymbols() {
-    if (allowlistProvider === null) return staticSymbols;
     const set = new Set(staticSymbols);
-    let dynamic;
-    try { dynamic = await allowlistProvider(); } catch { dynamic = []; }
-    for (const symbol of dynamic ?? []) {
-      if (typeof symbol === 'string' && /^[A-Z0-9]{2,20}$/.test(symbol.trim().toUpperCase())) set.add(symbol.trim().toUpperCase());
+    if (allowlistProvider !== null) {
+      let dynamic;
+      try { dynamic = await allowlistProvider(); } catch { dynamic = []; }
+      for (const symbol of dynamic ?? []) {
+        if (typeof symbol === 'string' && /^[A-Z0-9]{2,20}$/.test(symbol.trim().toUpperCase())) set.add(symbol.trim().toUpperCase());
+      }
     }
     return set;
   }
@@ -255,9 +254,9 @@ export function createDemoExecutionAdapter(options) {
         return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: `Demo entry outcome is unknown; reconciled by orderLinkId and was not resent.${errorExchangeDetail(error)}`, orderLinkId, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
       }
     },
-    async reducePosition({ symbol, quantity, side }) {
+    async reducePosition({ symbol, quantity, side, emergency = false }) {
       const before = await position(symbol);
-      if (!await isAllowedSymbol(symbol) || !before || !Number.isFinite(quantity) || quantity <= 0 || !side) return { ok: false, reasonCode: REASON_CODE.UNREPRESENTABLE_QUANTITY, message: 'Invalid Demo reduce request.' };
+      if ((!emergency && !await isAllowedSymbol(symbol)) || !before || !Number.isFinite(quantity) || quantity <= 0 || !side) return { ok: false, reasonCode: REASON_CODE.UNREPRESENTABLE_QUANTITY, message: 'Invalid Demo reduce request.' };
       const requested = Math.min(quantity, before.quantity);
       const order = await client.placeOrder({ symbol, side: side === 'LONG' || side === 'Buy' ? 'Sell' : 'Buy', orderType: 'Market', qty: String(requested), timeInForce: 'IOC', positionIdx: 0, reduceOnly: true });
       const after = await position(symbol, (current) => current === null || current.quantity < before.quantity);
@@ -266,13 +265,13 @@ export function createDemoExecutionAdapter(options) {
       if (!confirmation.ok) return confirmation;
       return { ok: true, order, position: after, reducedQuantity: before.quantity - (after?.quantity ?? 0), fill: confirmation.event };
     },
-    async closePosition({ symbol, quantity, side }) {
-      return this.reducePosition({ symbol, quantity, side });
+    async closePosition({ symbol, quantity, side, emergency = false }) {
+      return this.reducePosition({ symbol, quantity, side, emergency });
     },
     /**
      * Emergency-only, reduce-only convergence used by the runtime kill switch.
-     * Demo-ops v1: with no explicit symbol it converges EVERY allowlisted
-     * symbol that still holds a position or a working order (TOP-N universe);
+     * Demo-ops v1: with no explicit symbol it converges EVERY allowlisted or
+     * live-position symbol, including one displaced from the TOP-N universe;
      * with a symbol it keeps the historical single-symbol behavior. FLAT is
      * only true when every targeted symbol was exchange-confirmed flat.
      */
@@ -280,17 +279,21 @@ export function createDemoExecutionAdapter(options) {
       if (typeof client.cancelAllOrders !== 'function') {
         return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten requires cancelAllOrders capability.' };
       }
-      const targets = symbol !== undefined ? [symbol] : [...(await allowedSymbols())];
+      const liveSymbols = ((await accountProvider()).positions ?? [])
+        .map(normalizeDemoPosition)
+        .filter(Boolean)
+        .map((position) => position.symbol);
+      const targets = symbol !== undefined ? [symbol] : [...new Set([...(await allowedSymbols()), ...liveSymbols])];
       const results = [];
       for (const target of targets) {
-        if (!(await isAllowedSymbol(target))) {
+        if (!(await isAllowedSymbol(target)) && !liveSymbols.includes(target)) {
           results.push({ symbol: target, ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: 'Flatten target outside the executable whitelist.' });
           continue;
         }
         await client.cancelAllOrders({ symbol: target });
         const current = await position(target);
         if (current === null) { results.push({ symbol: target, ok: true, cancelled: true, position: null }); continue; }
-        const closed = await this.closePosition({ symbol: target, quantity: current.quantity, side: current.side });
+        const closed = await this.closePosition({ symbol: target, quantity: current.quantity, side: current.side, emergency: true });
         if (!closed.ok) { results.push({ symbol: target, ...closed, cancelled: true }); continue; }
         const flat = await position(target, (value) => value === null);
         if (flat !== null) results.push({ symbol: target, ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten did not confirm FLAT position.', cancelled: true, position: flat });

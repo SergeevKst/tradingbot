@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 
 import { createDemoExecutionAdapter, normalizeDemoPosition } from '../src/execution/demo-adapter.mjs';
 import { DEMO_REST_BASE_URL } from '../src/config/demo.mjs';
+import { createDemoPositionAwareAllowlistProvider } from '../scripts/demo_loop.mjs';
 
 const ETH = { symbol: 'ETHUSDT', size: '1', side: 'Buy', avgPrice: '100', stopLoss: '99', takeProfit: '104' };
 
@@ -117,4 +118,47 @@ test('DEMO whitelist: reduce/modify paths follow the same provider, normalizeDem
   const outside = await adapter.modifyPositionProtection({ symbol: 'SOLUSDT', stopLoss: 1 });
   assert.equal(outside.ok, false, 'a symbol outside the dynamic allowlist cannot even have protection modified');
   assert.equal(normalizeDemoPosition(ETH).symbol, 'ETHUSDT');
+});
+
+test('DEMO whitelist: displaced open symbols remain serviceable until FLAT, then rejoin through TOP-N', async () => {
+  let positions = [{ ...ETH }];
+  let universe = ['BTCUSDT'];
+  const symbolAllowlistProvider = createDemoPositionAwareAllowlistProvider({
+    getScannedUniverse: () => universe,
+    getOpenPositions: async () => positions,
+  });
+  const client = mockClient();
+  client.setTradingStop = async (body) => {
+    positions = positions.map((position) => position.symbol === body.symbol ? { ...position, stopLoss: body.stopLoss ?? position.stopLoss, takeProfit: body.takeProfit ?? position.takeProfit } : position);
+    return {};
+  };
+  client.placeOrder = async (body) => {
+    client.calls.push(['place', body]);
+    if (body.reduceOnly) positions = positions.filter((position) => position.symbol !== body.symbol);
+    else positions = [{ symbol: body.symbol, size: body.qty, side: body.side, avgPrice: '100', stopLoss: body.stopLoss, takeProfit: body.takeProfit }];
+    return { orderId: `x-${client.calls.length}` };
+  };
+  const adapter = createDemoExecutionAdapter({
+    demo: true, client,
+    accountProvider: async () => ({ positions }),
+    journal: { record: async () => {} },
+    symbolAllowlistProvider,
+    sleep: async () => {},
+  });
+
+  assert.deepEqual((await symbolAllowlistProvider()).sort(), ['BTCUSDT', 'ETHUSDT']);
+  assert.equal((await adapter.modifyPositionProtection({ symbol: 'ETHUSDT', stopLoss: 98, takeProfit: 105 })).ok, true);
+  assert.equal((await adapter.reducePosition({ symbol: 'ETHUSDT', quantity: 1, side: 'LONG' })).ok, true);
+
+  positions = [{ ...ETH }];
+  assert.equal((await adapter.closePosition({ symbol: 'ETHUSDT', quantity: 1, side: 'LONG' })).ok, true);
+  positions = [{ ...ETH }];
+  assert.equal((await adapter.emergencyFlatten()).ok, true);
+  assert.deepEqual(positions, []);
+  assert.deepEqual(await symbolAllowlistProvider(), ['BTCUSDT'], 'a successful FLAT reconciliation removes the displaced symbol');
+
+  const proposal = { symbol: 'ETHUSDT', side: 'LONG', entryPrice: 100, stopLossPrice: 90, takeProfitPrice: 120, strategyId: 'reopen', intentId: 'reopen-1' };
+  assert.equal((await adapter.openPosition({ proposal, riskResult: { approved: true, estimatedQuantity: 1 } })).ok, false, 'FLAT symbol outside TOP-N cannot re-enter');
+  universe = ['ETHUSDT'];
+  assert.equal((await adapter.openPosition({ proposal: { ...proposal, intentId: 'reopen-2' }, riskResult: { approved: true, estimatedQuantity: 1 } })).ok, true, 'reopened symbol follows the normal TOP-N entry path');
 });
