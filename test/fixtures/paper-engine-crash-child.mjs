@@ -67,6 +67,7 @@ const engine = createTradingEngine({
   marketData: { getSnapshots: async () => [{ ...(await market.getSnapshot('BTCUSDT')), timestamp: snapshotTime() }] },
   trader: createScriptedTrader([{ ok: true, decision }]),
   fees: { entryRate: 0.001, exitRate: 0.001 },
+  costModel: { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1 },
   budget: restarted ? { maxCostPerDay: 1 } : undefined,
   logger: quietLogger,
 });

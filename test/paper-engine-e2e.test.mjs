@@ -20,11 +20,12 @@ test('PAPER E2E: scripted entry, persisted protection, partial reduction and res
     closePosition: async () => { closed += 1; position = null; },
   };
   const marketData = { getSnapshots: async () => [snap(price)] };
-  const engine = createTradingEngine({ session, marketData, trader: createScriptedTrader([{ ok: true, decision: entered() }, { ok: false, status: 'HOLD' }]), now: () => NOW, fees: { entryRate: 0.001, exitRate: 0.001 } });
+  const costModel = { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1 };
+  const engine = createTradingEngine({ session, marketData, trader: createScriptedTrader([{ ok: true, decision: entered() }, { ok: false, status: 'HOLD' }]), now: () => NOW, fees: { entryRate: 0.001, exitRate: 0.001 }, costModel });
   assert.equal((await engine.cycle()).entry.status, 'ENTERED');
   price = 101.1; await engine.cycle(); assert.equal(protectedCount, 1, 'fee-aware break-even protection is active');
   price = 102.1; await engine.cycle(); assert.equal(reduced, 0.4, 'partial close uses reduce-only quantity');
-  const restarted = createTradingEngine({ session, marketData, trader: createScriptedTrader([{ ok: true, decision: entered() }]), now: () => NOW });
+  const restarted = createTradingEngine({ session, marketData, trader: createScriptedTrader([{ ok: true, decision: entered() }]), now: () => NOW, costModel });
   await restarted.recover();
   assert.equal((await restarted.cycle()).entry.status, 'DUPLICATE_ENTRY');
   await session.closePosition({}); assert.equal(closed, 1); assert.equal(position, null);

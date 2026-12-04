@@ -88,7 +88,7 @@ test('DEMO engine journals an entry reservation before submit and releases it wh
   session = await createDemoSession({ adapter, journal });
   const decision = { decision_id: 'demo-race', symbol: 'BTCUSDT', hypothesis: 'journal-before-submit', action: 'ENTER_LONG', entry_price: 100, stop_loss: 99, take_profit: 104, confidence: 0.8, trade_plan: { breakeven: { enabled: false }, trailing: { enabled: false }, partial_close: { enabled: false }, max_hold_minutes: 1 }, invalidation_conditions: [], reevaluation_triggers: [] };
   const snapshot = { symbol: 'BTCUSDT', timestamp: new Date(1_767_225_600_000).toISOString(), markPrice: 100, lastPrice: 100 };
-  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => 1_767_225_600_000 });
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => 1_767_225_600_000, costModel: { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1 } });
 
   await engine.recover();
   assert.equal((await engine.cycle()).entry.status, 'KILL_SWITCH');
