@@ -72,7 +72,7 @@ function countingTrader(outcome = { ok: false, status: 'NO_TRADE' }) {
   return { calls, decide: async (request) => { calls.push(request); return { ...outcome, telemetry: null }; } };
 }
 
-test('AC2 cost contract: assembled Trader request carries configured costs and absent costs stay fail-closed', async () => {
+test('AC2 cost contract: assembled Trader request carries configured costs and absent costs are marked unavailable', async () => {
   const configuredTrader = countingTrader();
   const configured = harness({
     trader: configuredTrader,
@@ -87,6 +87,23 @@ test('AC2 cost contract: assembled Trader request carries configured costs and a
   const unavailable = harness({ trader: unavailableTrader });
   await unavailable.engine.cycle();
   assert.equal(unavailableTrader.calls[0].context.cost_model.status, 'UNAVAILABLE');
+});
+
+test('AC2 cost contract: unavailable costs deterministically refuse a valid-looking entry', async () => {
+  const trader = countingTrader({
+    ok: true,
+    decision: {
+      action: 'ENTER_LONG', symbol: 'BTCUSDT', decision_id: 'missing-cost-model', hypothesis: 'test',
+      entry_price: 100, stop_loss: 99, take_profit: 102, confidence: 0.8,
+    },
+  });
+  const { engine, events, session } = harness({ trader });
+  let submissions = 0;
+  session.submit = async () => { submissions += 1; return { executed: true }; };
+  const result = await engine.cycle();
+  assert.equal(result.entry.status, 'COST_MODEL_UNAVAILABLE');
+  assert.equal(submissions, 0, 'an unavailable cost model cannot reach risk admission');
+  assert.ok(events.some((event) => event.reason === 'COST_MODEL_UNAVAILABLE' && event.metadata?.kind === 'ADMISSION_REFUSED'));
 });
 
 test('AC1 gate: repeated identical candidate snapshots skip with AI_SKIP_UNCHANGED and zero model calls', async () => {

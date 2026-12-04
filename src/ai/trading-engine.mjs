@@ -282,6 +282,18 @@ export function createTradingEngine(options) {
       }
       if (!ENTRY_ACTIONS.has(decision.action)) return called({ status: decision.action });
       if (update || session.killSwitchState?.().engaged) return called({ status: update ? 'UPDATE_NO_ENTRY' : 'KILL_SWITCH' });
+      // This is deliberately deterministic rather than a prompt-only policy.
+      // A model response cannot admit a new position unless the exact request
+      // carried an explicit fee + slippage model that permits a post-cost
+      // outcome calculation. Position-protection actions above remain intact.
+      if (context?.cost_model?.status !== 'CONFIGURED') {
+        await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, decision.symbol, 'COST_MODEL_UNAVAILABLE', {
+          kind: 'ADMISSION_REFUSED',
+          reasonCode: 'COST_MODEL_UNAVAILABLE',
+          cost_model_status: context?.cost_model?.status ?? 'UNAVAILABLE',
+        });
+        return called({ status: 'COST_MODEL_UNAVAILABLE' });
+      }
       const key = entryDedupeKey(decision);
       if (entryKeys.has(key)) return called({ status: 'DUPLICATE_ENTRY' });
       // A file-backed kill switch may have appeared while the provider was

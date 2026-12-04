@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-import { createDemoKillSwitchRefresh, createDemoTrader } from '../scripts/demo_loop.mjs';
+import { createDemoCostModel, createDemoKillSwitchRefresh, createDemoTrader } from '../scripts/demo_loop.mjs';
 import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
 import { topUniverse } from './fixtures/trader-context-snapshot.mjs';
@@ -62,6 +62,19 @@ test('DEMO CONTROLLED VERDICT: refuses every non-DEMO composition', async () => 
   );
 });
 
+test('DEMO cost model: partial configuration is unavailable and all explicit assumptions are preserved', () => {
+  const partial = createDemoCostModel({ takerFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1, costAssumptionsExplicit: false });
+  assert.match(partial.reason, /must all be explicitly configured/);
+  assert.deepEqual(createDemoCostModel({
+    takerFeeRate: 0.001, exitFeeRate: 0.0011, slippageBps: 1, costAssumptionsExplicit: true,
+  }), {
+    entryFeeRate: 0.001,
+    exitFeeRate: 0.0011,
+    slippageBps: 1,
+    source: 'PAPER_TAKER_FEE_RATE, PAPER_EXIT_FEE_RATE, PAPER_SLIPPAGE_BPS (explicit Demo assumptions)',
+  });
+});
+
 test('DEMO CONTROLLED VERDICT: a bounded unavailable window closes and the next ENTER is serviced', async () => {
   const captured = journal();
   const enter = JSON.parse(await readFile(new URL('./fixtures/controlled-demo-verdict.json', import.meta.url), 'utf8'))[0];
@@ -78,7 +91,10 @@ test('DEMO CONTROLLED VERDICT: a bounded unavailable window closes and the next 
     submit: async () => { submitted += 1; return { executed: true }; },
   };
   const snapshot = { ...topUniverse()[0], timestamp: new Date(1_767_225_600_000).toISOString() };
-  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot] }, trader, now: () => 1_767_225_600_000, logger });
+  const engine = createTradingEngine({
+    session, marketData: { getSnapshots: async () => [snapshot] }, trader, now: () => 1_767_225_600_000, logger,
+    costModel: { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1, source: 'test-only explicit assumptions' },
+  });
 
   assert.equal((await engine.cycle()).entry.status, 'NO_TRADE');
   assert.equal((await engine.cycle()).entry.status, 'NO_TRADE');

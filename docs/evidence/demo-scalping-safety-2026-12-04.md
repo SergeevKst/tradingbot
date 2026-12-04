@@ -44,12 +44,16 @@ it is never a forced entry.
 
 The real Demo request now also carries a bounded `cost_model`. It is `CONFIGURED`
 only when `PAPER_TAKER_FEE_RATE`, `PAPER_EXIT_FEE_RATE`, and the explicitly
-operator-supplied `PAPER_SLIPPAGE_BPS` are present; it serializes both fee rates,
-slippage in bps, and the configuration source. If slippage is absent or malformed,
-the request marks the cost model `UNAVAILABLE`; the prompt already requires
-`NO_TRADE` when that prevents defensible post-cost geometry. This is an assumption
-contract, not a claim of live fills or actual exchange fees. The Demo execution
-fee model uses the same configured fee rates; no cap, capital, or risk limit moved.
+operator-supplied `PAPER_SLIPPAGE_BPS` are all present; it serializes both fee
+rates, slippage in bps, and the configuration source. Existing synthetic simulator
+fee defaults remain available to the legacy paper simulator but are never relabelled
+as Demo decision assumptions. With absent, partial, malformed, or otherwise invalid
+cost configuration the request marks the model `UNAVAILABLE`, and deterministic
+entry admission refuses `ENTER_LONG` and `ENTER_SHORT` with
+`COST_MODEL_UNAVAILABLE`; position-protection actions remain available. This is an
+assumption contract, not a claim of live fills or actual exchange fees. The Demo
+execution fee model uses the same configured fee rates; no cap, capital, or risk
+limit moved.
 
 ## Independent historical evaluation and limitations
 
@@ -84,8 +88,8 @@ while paused.
 
 Targeted tests executed successfully:
 
-`node --test test/engine-budget.test.mjs test/demo-ops-engine.test.mjs test/market-gate.test.mjs test/trader-context.test.mjs test/trader-skills.test.mjs test/trader-prompt.test.mjs test/trader-decision-service.test.mjs test/paper-config.test.mjs`
+`node --test test/engine-budget.test.mjs test/demo-ops-engine.test.mjs test/market-gate.test.mjs test/trader-context.test.mjs test/trader-skills.test.mjs test/trader-prompt.test.mjs test/trader-decision-service.test.mjs test/paper-config.test.mjs test/demo-controlled-verdict.test.mjs`
 
-Result: 85 passed, 0 failed. This includes paused PARTIAL_CLOSE and REEVALUATE normal/scan-failure regressions, next-estimate cap, actual-vs-estimated counters, assembled skill-request evidence, bounded OHLCV context, every named setup, M1 admission with M15 context, M15-only refusal, unavailable-entry-data refusal, configured/unavailable Demo cost-contract payload checks, and slippage configuration validation.
+Result: 93 passed, 0 failed. This includes paused PARTIAL_CLOSE and REEVALUATE normal/scan-failure regressions, next-estimate cap, actual-vs-estimated counters, assembled skill-request evidence, bounded OHLCV context, every named setup, M1 admission with M15 context, M15-only refusal, unavailable-entry-data refusal, configured/unavailable Demo cost-contract payload checks, explicit-only fee/slippage configuration, and deterministic refusal of a valid-looking entry before risk submission when the cost model is unavailable.
 
 `node scripts/scalping_historical_eval.mjs` regenerated the checked-in held-out evaluation artifact above. A prior broad test run exposed pre-existing unrelated Telegram prompt parsing failures (`telegram-guard`, `telegram-ideas`, `telegram-monitor`) and is not represented as a passing full suite.

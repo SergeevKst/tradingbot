@@ -61,6 +61,7 @@ export const DEFAULT_MARKET_CONFIG = Object.freeze({
  * @property {number} takerFeeRate simulated entry fee rate
  * @property {number} exitFeeRate simulated exit fee rate
  * @property {number | null} slippageBps explicit Demo decision assumption; null means unavailable
+ * @property {boolean} costAssumptionsExplicit true only when all Demo decision-cost inputs were supplied
  * @property {string} defaultSymbol symbol the PAPER bootstrap inspects
  * @property {string} timezone session timezone (UTC)
  * @property {string} stateFile path to the persisted state file
@@ -87,6 +88,13 @@ export const DEFAULT_MARKET_CONFIG = Object.freeze({
  * @throws {ConfigError}
  */
 export function loadPaperConfig(env = process.env) {
+  // Keep synthetic defaults for the legacy paper simulator, but retain whether
+  // an operator actually supplied every input needed for a Trader post-cost
+  // decision. Defaults must never be presented to the Trader as observed or
+  // configured Demo costs.
+  const costAssumptionsExplicit = !isAbsent(env.PAPER_TAKER_FEE_RATE)
+    && !isAbsent(env.PAPER_EXIT_FEE_RATE)
+    && !isAbsent(env.PAPER_SLIPPAGE_BPS);
   const takerFeeRate = parseNumber(env.PAPER_TAKER_FEE_RATE, {
     field: 'PAPER_TAKER_FEE_RATE',
     fallback: DEFAULT_FEE_MODEL.takerRate,
@@ -153,6 +161,7 @@ export function loadPaperConfig(env = process.env) {
     takerFeeRate,
     exitFeeRate,
     slippageBps,
+    costAssumptionsExplicit,
     timezone,
     defaultSymbol,
     stateFile: String(env.PAPER_STATE_FILE ?? DEFAULT_PAPER_PATHS.stateFile),

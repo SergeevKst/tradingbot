@@ -32,11 +32,11 @@ export const DEMO_MARKET_STEP_TIMEOUT_MS = 75_000;
  * operator supplies PAPER_SLIPPAGE_BPS. This makes no claim about actual costs.
  */
 export function createDemoCostModel(paper) {
-  if (!paper || !Number.isFinite(paper.takerFeeRate) || !Number.isFinite(paper.exitFeeRate)) {
-    return Object.freeze({ reason: 'Demo fee configuration is unavailable.' });
+  if (!paper?.costAssumptionsExplicit) {
+    return Object.freeze({ reason: 'PAPER_TAKER_FEE_RATE, PAPER_EXIT_FEE_RATE, and PAPER_SLIPPAGE_BPS must all be explicitly configured; synthetic simulator defaults are not decision-cost assumptions.' });
   }
-  if (!Number.isFinite(paper.slippageBps)) {
-    return Object.freeze({ reason: 'PAPER_SLIPPAGE_BPS is not configured; no slippage assumption is available.' });
+  if (!Number.isFinite(paper.takerFeeRate) || !Number.isFinite(paper.exitFeeRate) || !Number.isFinite(paper.slippageBps)) {
+    return Object.freeze({ reason: 'Explicit Demo cost assumptions are incomplete or invalid.' });
   }
   return Object.freeze({
     entryFeeRate: paper.takerFeeRate,
