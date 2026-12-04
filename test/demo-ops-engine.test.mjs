@@ -33,12 +33,12 @@ function snapshot(symbol = 'BTCUSDT', trend = 0.002) {
   return {
     symbol, timestamp: new Date(NOW + 120 * 900_000).toISOString(), lastPrice: last, markPrice: last,
     bid: last * 0.9998, ask: last * 1.0002, volume: 1e6, fundingRate: 0.0001, turnover24hUsd: 5e9,
-    candlesByTimeframe: { '15': rows }, candleTimeframe: '15', candles: rows,
+    candlesByTimeframe: { '1': rows, '15': rows }, candleTimeframe: '1', candles: rows,
     instrument: { tickSize: 0.1, qtyStep: 0.001, minOrderQty: 0.001, maxLeverage: 10, minNotionalUsd: 5 },
   };
 }
 
-function harness({ events = [], trader, gate, budget, paused = null, position = null, snapshots = [snapshot()] } = {}) {
+function harness({ events = [], trader, gate, budget, paused = null, position = null, snapshots = [snapshot()], scanFails = false, costModel } = {}) {
   const session = {
     mode: 'PAPER',
     journal: { record: async (event) => events.push(event), read: async () => ({ events, skippedTail: false }) },
@@ -52,11 +52,12 @@ function harness({ events = [], trader, gate, budget, paused = null, position = 
   };
   const engine = createTradingEngine({
     session,
-    marketData: { getSnapshots: async () => snapshots, getSnapshot: async () => snapshots[0] },
+    marketData: { getSnapshots: async () => { if (scanFails) throw new Error('scan unavailable'); return snapshots; }, getSnapshot: async () => snapshots[0] },
     trader,
     gate,
     budget,
     paused,
+    costModel,
     now: () => NOW,
     fees: { entryRate: 0, exitRate: 0 },
   });
@@ -71,6 +72,40 @@ function countingTrader(outcome = { ok: false, status: 'NO_TRADE' }) {
   return { calls, decide: async (request) => { calls.push(request); return { ...outcome, telemetry: null }; } };
 }
 
+test('AC2 cost contract: assembled Trader request carries configured costs and absent costs are marked unavailable', async () => {
+  const configuredTrader = countingTrader();
+  const configured = harness({
+    trader: configuredTrader,
+    costModel: { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1, source: 'test Demo assumptions' },
+  });
+  await configured.engine.cycle();
+  assert.deepEqual(configuredTrader.calls[0].context.cost_model, {
+    status: 'CONFIGURED', entry_fee_rate: 0.001, exit_fee_rate: 0.001, slippage_bps: 1, source: 'test Demo assumptions',
+  });
+
+  const unavailableTrader = countingTrader();
+  const unavailable = harness({ trader: unavailableTrader });
+  await unavailable.engine.cycle();
+  assert.equal(unavailableTrader.calls[0].context.cost_model.status, 'UNAVAILABLE');
+});
+
+test('AC2 cost contract: unavailable costs deterministically refuse a valid-looking entry', async () => {
+  const trader = countingTrader({
+    ok: true,
+    decision: {
+      action: 'ENTER_LONG', symbol: 'BTCUSDT', decision_id: 'missing-cost-model', hypothesis: 'test',
+      entry_price: 100, stop_loss: 99, take_profit: 102, confidence: 0.8,
+    },
+  });
+  const { engine, events, session } = harness({ trader });
+  let submissions = 0;
+  session.submit = async () => { submissions += 1; return { executed: true }; };
+  const result = await engine.cycle();
+  assert.equal(result.entry.status, 'COST_MODEL_UNAVAILABLE');
+  assert.equal(submissions, 0, 'an unavailable cost model cannot reach risk admission');
+  assert.ok(events.some((event) => event.reason === 'COST_MODEL_UNAVAILABLE' && event.metadata?.kind === 'ADMISSION_REFUSED'));
+});
+
 test('AC1 gate: repeated identical candidate snapshots skip with AI_SKIP_UNCHANGED and zero model calls', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ops-gate-'));
   const gate = createMarketGate({ store: createFingerprintStore(path.join(dir, 'fp.json'), { now: () => NOW }), limits: {}, now: () => NOW });
@@ -78,6 +113,8 @@ test('AC1 gate: repeated identical candidate snapshots skip with AI_SKIP_UNCHANG
   const { engine, events } = harness({ trader, gate });
   await engine.cycle();
   assert.equal(trader.calls.length, 1, 'a fresh changed state calls the Trader once');
+  assert.equal(trader.calls[0].context.symbols[0].entry_setup.timeframe, '1', 'assembled Trader request carries the M1 entry evidence');
+  assert.equal(typeof trader.calls[0].context.symbols[0].entry_setup.evidence.trigger, 'string');
   const result = await engine.cycle();
   assert.equal(trader.calls.length, 1, 'the identical fingerprint adds no further calls');
   assert.equal(result.entry.status, AI_SKIP.UNCHANGED);
@@ -161,6 +198,37 @@ test('AC4 pause: operator pause stops AI calls but keeps onMarketUpdate/plan pro
   const resumed = await engine.cycle();
   assert.notEqual(resumed.status, 'PAUSED', 'resume (file removed) restores the normal cycle without a restart');
 });
+
+test('AC4 regression: pause blocks PARTIAL_CLOSE service AI while deterministic reduction continues', async () => {
+  const position = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 };
+  const partialPlan = { ...plan, partial_close: { enabled: true, trigger_r: 1, size_pct: 0.5 } };
+  const seed = [{ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, symbol: 'BTCUSDT', metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: { decision_id: 'partial', opened_at: NOW - 60_000, initial_stop_loss: 99, plan: partialPlan, invalidation_conditions: [], reevaluation_triggers: [], fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false } } }];
+  const trader = countingTrader();
+  const { engine, session } = harness({ events: seed, trader, paused: async () => true, position, snapshots: [snapshot('BTCUSDT', 0.002)] });
+  await engine.recover();
+  let reductions = 0;
+  session.reducePosition = async () => { reductions += 1; return { ok: true }; };
+  await engine.cycle();
+  assert.equal(reductions, 1, 'deterministic partial reduction remains active');
+  assert.equal(trader.calls.length, 0, 'OPS_PAUSE blocks the PARTIAL_CLOSE service request');
+});
+
+for (const scanFails of [false, true]) {
+  test(`AC4 regression: pause blocks REEVALUATE service AI${scanFails ? ' during scan failure' : ''}`, async () => {
+    const position = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 };
+    const seed = [{ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, symbol: 'BTCUSDT', metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: {
+      decision_id: 'reevaluate', opened_at: NOW - 60_000, initial_stop_loss: 99, plan,
+      invalidation_conditions: [], reevaluation_triggers: [{ kind: 'PRICE_MOVE_R', direction: 'FAVOURABLE', r_multiple: 0.5 }],
+      fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false,
+    } } }];
+    const trader = countingTrader();
+    const { engine } = harness({ events: seed, trader, paused: async () => true, position, snapshots: [snapshot('BTCUSDT', 0.002)], scanFails });
+    await engine.recover();
+    const result = await engine.cycle();
+    assert.equal(trader.calls.length, 0, 'OPS_PAUSE blocks the REEVALUATE provider request');
+    if (scanFails) assert.equal(result.protectionOnly, true, 'deterministic protection persists on scan failure');
+  });
+}
 
 test('GLOBAL caps stay hard across lanes: 100/100 spent refuses test AND ops on the daily cap', async () => {
   const { budgetRefusal, replayEngineBudget } = await import('../src/ai/engine-budget.mjs');

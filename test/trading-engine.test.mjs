@@ -184,7 +184,7 @@ test('ENGINE: confirmed entry re-invokes Trader and applies UPDATE_TP as exchang
     modifyPositionProtection: async (input) => calls.push(input),
   };
   const replies = [{ ok: true, decision: entered }, { ok: true, decision: updateTp }];
-  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot(100)] }, trader: { decide: async () => replies.shift() }, now: () => NOW });
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snapshot(100)] }, trader: { decide: async () => replies.shift() }, now: () => NOW, costModel: { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1 } });
   assert.equal((await engine.cycle()).entry.status, 'ENTERED');
   assert.deepEqual(calls, [{ symbol: 'BTCUSDT', takeProfit: 105 }]);
 });
@@ -205,6 +205,7 @@ test('ENGINE: journals the execution admission refusal reason after reserving an
   const engine = createTradingEngine({
     session, marketData: { getSnapshots: async () => [snapshot(100)] },
     trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW,
+    costModel: { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1 },
   });
 
   const result = await engine.cycle();

@@ -12,7 +12,7 @@
  * @module config/paper
  */
 import { ConfigError } from './config-error.mjs';
-import { parseEnum, parseNumber } from './parse.mjs';
+import { isAbsent, parseEnum, parseNumber } from './parse.mjs';
 
 /** Timezones supported for the daily trading session. Only UTC for now. */
 export const SESSION_TIMEZONE = Object.freeze({
@@ -60,6 +60,8 @@ export const DEFAULT_MARKET_CONFIG = Object.freeze({
  * @typedef {object} PaperConfig
  * @property {number} takerFeeRate simulated entry fee rate
  * @property {number} exitFeeRate simulated exit fee rate
+ * @property {number | null} slippageBps explicit Demo decision assumption; null means unavailable
+ * @property {boolean} costAssumptionsExplicit true only when all Demo decision-cost inputs were supplied
  * @property {string} defaultSymbol symbol the PAPER bootstrap inspects
  * @property {string} timezone session timezone (UTC)
  * @property {string} stateFile path to the persisted state file
@@ -86,6 +88,13 @@ export const DEFAULT_MARKET_CONFIG = Object.freeze({
  * @throws {ConfigError}
  */
 export function loadPaperConfig(env = process.env) {
+  // Keep synthetic defaults for the legacy paper simulator, but retain whether
+  // an operator actually supplied every input needed for a Trader post-cost
+  // decision. Defaults must never be presented to the Trader as observed or
+  // configured Demo costs.
+  const costAssumptionsExplicit = !isAbsent(env.PAPER_TAKER_FEE_RATE)
+    && !isAbsent(env.PAPER_EXIT_FEE_RATE)
+    && !isAbsent(env.PAPER_SLIPPAGE_BPS);
   const takerFeeRate = parseNumber(env.PAPER_TAKER_FEE_RATE, {
     field: 'PAPER_TAKER_FEE_RATE',
     fallback: DEFAULT_FEE_MODEL.takerRate,
@@ -98,6 +107,11 @@ export function loadPaperConfig(env = process.env) {
     min: 0,
     max: 0.1,
   });
+  // Do not silently invent a market-impact assumption. An absent value travels
+  // to the Trader as unavailable, which makes post-cost entry geometry fail closed.
+  const slippageBps = isAbsent(env.PAPER_SLIPPAGE_BPS)
+    ? null
+    : parseNumber(env.PAPER_SLIPPAGE_BPS, { field: 'PAPER_SLIPPAGE_BPS', min: 0, max: 10_000 });
 
   const timezone = parseEnum(env.PAPER_TIMEZONE, {
     field: 'PAPER_TIMEZONE',
@@ -146,6 +160,8 @@ export function loadPaperConfig(env = process.env) {
     // places would let a user set one variable and silently get the other.
     takerFeeRate,
     exitFeeRate,
+    slippageBps,
+    costAssumptionsExplicit,
     timezone,
     defaultSymbol,
     stateFile: String(env.PAPER_STATE_FILE ?? DEFAULT_PAPER_PATHS.stateFile),

@@ -74,7 +74,7 @@ test('GATE M4: a kill switch engaged after cycle start blocks admission before R
   let submitted = 0;
   const decision = { decision_id: 'race', symbol: 'BTCUSDT', hypothesis: 'race', action: 'ENTER_LONG', entry_price: 100, stop_loss: 99, take_profit: 104, confidence: 0.8, trade_plan: plan, invalidation_conditions: [], reevaluation_triggers: [] };
   const session = { journal: { record: async () => {}, read: async () => ({ events: [] }) }, onMarketUpdate: async () => {}, getOpenPositions: async () => [], killSwitchState: () => ({ engaged }), submit: async () => { submitted += 1; return { executed: true }; } };
-  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snap(100)] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW, beforeSubmit: async () => { engaged = true; } });
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snap(100)] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW, beforeSubmit: async () => { engaged = true; }, costModel: { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1 } });
   await engine.recover();
   assert.equal((await engine.cycle()).entry.status, 'KILL_SWITCH');
   assert.equal(submitted, 0);
@@ -100,7 +100,8 @@ test('GATE M4: a kill switch engaged during ENTRY_DEDUPE reservation releases it
     onMarketUpdate: async () => {}, getOpenPositions: async () => [], killSwitchState: () => ({ engaged }),
     submit: async () => { submitted += 1; return { executed: true }; },
   };
-  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snap(100)] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW });
+  const costModel = { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1 };
+  const engine = createTradingEngine({ session, marketData: { getSnapshots: async () => [snap(100)] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW, costModel });
   await engine.recover();
   assert.equal((await engine.cycle()).entry.status, 'KILL_SWITCH');
   assert.equal(submitted, 0, 'the admission-boundary guard must prevent submit after the reservation await');
@@ -112,7 +113,7 @@ test('GATE M4: a kill switch engaged during ENTRY_DEDUPE reservation releases it
   engaged = false;
   assert.equal((await engine.cycle()).entry.status, 'ENTERED', 'released dedupe state permits a clean next cycle');
   assert.equal(submitted, 1);
-  const recovered = createTradingEngine({ session, marketData: { getSnapshots: async () => [snap(100)] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW });
+  const recovered = createTradingEngine({ session, marketData: { getSnapshots: async () => [snap(100)] }, trader: { decide: async () => ({ ok: true, decision }) }, now: () => NOW, costModel });
   assert.equal((await recovered.recover()).entries, 1, 'the journal replay agrees with the current submitted reservation');
 });
 

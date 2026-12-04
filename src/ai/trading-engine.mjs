@@ -76,7 +76,7 @@ export function replayTradingEngine(events) {
  * @param {{
  *  session: object, marketData: { getSnapshots: () => Promise<object[]> }, trader: { decide: Function },
  *  journal?: { record: Function }, fees?: object, now?: () => number,
- *  maxSnapshotAgeMs?: number, minSnapshots?: number, contextMaxSymbols?: number, logger?: object,
+ *  maxSnapshotAgeMs?: number, minSnapshots?: number, contextMaxSymbols?: number, costModel?: object, logger?: object,
  *  sleep?: (ms: number) => Promise<void>, random?: () => number,
  *  beforeCycle?: () => Promise<void>, beforeSubmit?: () => Promise<void>,
  *  budget?: { maxCallsPerHour?: number, maxCallsPerDay?: number, maxCostPerDay?: number }
@@ -103,7 +103,7 @@ export function createTradingEngine(options) {
   }
   const plans = new Map();
   const entryKeys = new Set();
-  let budget = { hourlyCalls: 0, dailyCalls: 0, dailyCost: 0 };
+  let budget = { hourlyCalls: 0, dailyCalls: 0, dailyCost: 0, estimatedDailyCost: 0, actualDailyCost: 0 };
   let recovering = false;
   let running = false;
 
@@ -134,7 +134,7 @@ export function createTradingEngine(options) {
     }
   }
 
-  async function executePlan(position, snapshot) {
+  async function executePlan(position, snapshot, allowTrader = true) {
     const planState = plans.get(position.symbol);
     if (!planState) return [];
     const state = positionState(position, snapshot, planState);
@@ -185,7 +185,10 @@ export function createTradingEngine(options) {
           serviceTrigger = evaluation.trigger;
           if (!serviceTrigger) await record(JOURNAL_EVENT.AI_DECISION_REJECTED, position.symbol, AI_SKIP.UNCHANGED, { kind: 'gate_skip', fingerprint: evaluation.fingerprint });
         }
-        if (serviceTrigger) await askTrader([snapshot], position, true);
+        // A plan event remains observable while paused, but no event may reach
+        // the provider. The caller supplies this cycle's pause decision so the
+        // normal and scan-failure protection paths have identical semantics.
+        if (serviceTrigger && allowTrader) await askTrader([snapshot], position, true);
         continue;
       }
       // Completion is journaled and made durable only after the session confirms
@@ -211,7 +214,19 @@ export function createTradingEngine(options) {
       // an entry scan is an entry call. Both are accounted inside the single
       // global daily cap, and entry calls respect the share/spacing gates.
       const callKind = position !== null ? 'service' : 'entry';
-      const refusal = budgetRefusal(budget, options.budget, { purpose: callPurpose, kind: callKind, nowMs: now() });
+      context = buildTraderContext({ snapshots, maxSymbols: options.contextMaxSymbols ?? 10, costModel: options.costModel, now });
+      // Reserve the *next* request's assembled prompt estimate before the
+      // provider can be reached.  A cap is an admission envelope, not merely a
+      // post-hoc alarm: admitting a request that crosses it is an overshoot.
+      const nextEstimatedCost = typeof options.trader?.estimateCost === 'function'
+        ? options.trader.estimateCost({ context, position })
+        : 0;
+      const refusal = budgetRefusal(budget, options.budget, {
+        purpose: callPurpose,
+        kind: callKind,
+        nowMs: now(),
+        nextEstimatedCost,
+      });
       // Controlled evidence is an explicitly DEMO-only trader source. It never
       // invokes a provider and writes zero-spend telemetry, so model-call/cost
       // caps must not suppress the separately authorised mechanical proof.
@@ -220,7 +235,6 @@ export function createTradingEngine(options) {
         await record(JOURNAL_EVENT.AI_DECISION_CALL, null, refusal, { cost: { estimated: true, spent: false, input: 0, output: 0, unit: 'tokens' }, status: refusal, purpose: callPurpose, call_kind: callKind });
         return { status: 'BUDGET_REFUSED', reason: refusal };
       }
-      context = buildTraderContext({ snapshots, maxSymbols: options.contextMaxSymbols ?? 10, now });
       const outcome = await options.trader.decide({ context, position });
       // Past this line the Trader was actually called: the market state behind
       // the call was presented, so callers may commit analysis fingerprints.
@@ -233,12 +247,17 @@ export function createTradingEngine(options) {
       // A real service journals telemetry itself; re-read on the next recovery.
       // In-memory accounting is advanced only for a successful provider attempt.
       if (outcome?.telemetry?.cost?.spent === true) {
-        const spentCost = budget.dailyCost + Number(outcome.telemetry.cost.input ?? 0) + Number(outcome.telemetry.cost.output ?? 0);
+        const cost = outcome.telemetry.cost;
+        const estimatedCost = Number(cost.estimate_input ?? cost.input ?? 0) + Number(cost.estimate_output ?? cost.output ?? 0);
+        const actualCost = Number(cost.actual_input ?? cost.input ?? 0) + Number(cost.actual_output ?? cost.output ?? 0);
+        const spentCost = budget.dailyCost + estimatedCost;
         budget = {
           ...budget,
           hourlyCalls: budget.hourlyCalls + 1,
           dailyCalls: budget.dailyCalls + 1,
           dailyCost: spentCost,
+          estimatedDailyCost: (budget.estimatedDailyCost ?? budget.dailyCost) + estimatedCost,
+          actualDailyCost: (budget.actualDailyCost ?? budget.dailyCost) + actualCost,
           // Purpose lanes stay consistent even when no journal re-read follows.
           opsCalls: callPurpose === 'ops' ? (budget.opsCalls ?? 0) + 1 : budget.opsCalls,
           testCalls: callPurpose === 'test' ? (budget.testCalls ?? 0) + 1 : budget.testCalls,
@@ -263,6 +282,18 @@ export function createTradingEngine(options) {
       }
       if (!ENTRY_ACTIONS.has(decision.action)) return called({ status: decision.action });
       if (update || session.killSwitchState?.().engaged) return called({ status: update ? 'UPDATE_NO_ENTRY' : 'KILL_SWITCH' });
+      // This is deliberately deterministic rather than a prompt-only policy.
+      // A model response cannot admit a new position unless the exact request
+      // carried an explicit fee + slippage model that permits a post-cost
+      // outcome calculation. Position-protection actions above remain intact.
+      if (context?.cost_model?.status !== 'CONFIGURED') {
+        await record(JOURNAL_EVENT.TRADE_PLAN_ACTION, decision.symbol, 'COST_MODEL_UNAVAILABLE', {
+          kind: 'ADMISSION_REFUSED',
+          reasonCode: 'COST_MODEL_UNAVAILABLE',
+          cost_model_status: context?.cost_model?.status ?? 'UNAVAILABLE',
+        });
+        return called({ status: 'COST_MODEL_UNAVAILABLE' });
+      }
       const key = entryDedupeKey(decision);
       if (entryKeys.has(key)) return called({ status: 'DUPLICATE_ENTRY' });
       // A file-backed kill switch may have appeared while the provider was
@@ -364,9 +395,12 @@ export function createTradingEngine(options) {
         const snapshot = positionSnapshots.get(position.symbol);
         if (!snapshot) continue;
         try {
-          const positionEvents = await executePlan(position, snapshot);
+          const positionEvents = await executePlan(position, snapshot, !paused);
           events.push(...positionEvents);
-          if (positionEvents.some((event) => event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE)) {
+          // OPS_PAUSE prohibits *every* provider path, including the formerly
+          // overlooked PARTIAL_CLOSE service callback.  Mechanical reduction
+          // above deliberately remains active while paused.
+          if (!paused && positionEvents.some((event) => event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE)) {
             const currentPosition = await session.getPosition?.(position.symbol);
             if (currentPosition) await askTrader([snapshot], currentPosition, true);
           }
@@ -404,7 +438,17 @@ export function createTradingEngine(options) {
         return { status: 'GATED', events, entry: { status: skipped[0]?.reason ?? AI_SKIP.NO_SETUP, skipped: skipped.length } };
       }
       if (skipped.length > 0) await record(JOURNAL_EVENT.AI_DECISION_REJECTED, null, 'GATED_PARTIAL', { kind: 'gate_skip', skipped: skipped.length, analyzing: candidates.map((candidate) => candidate.snapshot.symbol) });
-      const entry = await askTrader(candidates.map((candidate) => candidate.snapshot));
+      // Preserve why a granular entry timeframe passed the deterministic gate
+      // in the actual outbound context.  This is advisory evidence only: the
+      // Trader still may return NO_TRADE and all risk admission remains below.
+      const entrySnapshots = candidates.map((candidate) => ({
+        ...candidate.snapshot,
+        entrySetup: {
+          name: candidate.setup, direction: candidate.direction, timeframe: candidate.timeframe,
+          evidence: candidate.evidence,
+        },
+      }));
+      const entry = await askTrader(entrySnapshots);
       // Commit analysis fingerprints only when the Trader call actually
       // happened. A budget refusal must NOT mark the state as analyzed — the
       // candidate stays eligible for analysis once budget reopens.

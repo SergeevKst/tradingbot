@@ -20,8 +20,9 @@
  *     decision can be bound to exactly the context it answered and a mismatched
  *     or stale binding is detectable;
  *   - BOUNDED, AND NEVER SILENTLY SO: the context is reduced in a fixed,
- *     deterministic ladder (extra fields → extra timeframes → instrument limits
- *     → symbol count) until it fits the byte cap. Every reduction is recorded in
+ *     deterministic ladder (extra fields → non-entry timeframes → instrument
+ *     limits → symbol count) until it fits the byte cap. A candidate's selected
+ *     M1/M3/M5 evidence is never dropped. Every reduction is recorded in
  *     the payload (`truncated`, `omitted_symbols`, `omitted_timeframes`), and if
  *     even the minimal context cannot fit, the builder THROWS rather than
  *     returning something over budget;
@@ -37,7 +38,7 @@ import { canonicalizeJson, sha256Hex } from '../config/jcs.mjs';
 import { summarizeCandles } from './indicators.mjs';
 
 /** Version of the context payload shape. */
-export const TRADER_CONTEXT_SCHEMA_VERSION = '1';
+export const TRADER_CONTEXT_SCHEMA_VERSION = '4';
 
 /** Default hard cap on the serialized context, in bytes (16 KB). */
 export const DEFAULT_TRADER_CONTEXT_BYTES = 16 * 1024;
@@ -188,10 +189,100 @@ function instrumentLimits(snapshot) {
   return Object.freeze(minNotional === null ? limits : { ...limits, min_notional_usd: minNotional });
 }
 
+/** Bounded decision-time OHLCV evidence; null records unavailable observations. */
+function compactCandles(candles, limit = 8) {
+  if (!Array.isArray(candles) || candles.length === 0) return null;
+  return candles.slice(-limit).map((candle) => Object.freeze({
+    t: finiteOrNull(candle.startTime), o: rounded(candle.open, 10), h: rounded(candle.high, 10),
+    l: rounded(candle.low, 10), c: rounded(candle.close, 10), v: rounded(candle.volume, 6),
+  }));
+}
+
+function observableLevels(candles) {
+  if (!Array.isArray(candles) || candles.length < 3) return null;
+  const tail = candles.slice(-20);
+  const highs = tail.map((c) => finiteOrNull(c.high)).filter((n) => n !== null);
+  const lows = tail.map((c) => finiteOrNull(c.low)).filter((n) => n !== null);
+  if (highs.length === 0 || lows.length === 0) return null;
+  return Object.freeze({ support: rounded(Math.min(...lows), 10), resistance: rounded(Math.max(...highs), 10) });
+}
+
+/**
+ * Return the last two observable swing highs and lows. A trend label or EMA
+ * direction is deliberately not evidence of price structure: only ordered
+ * extrema may establish HH/HL or LH/LL.
+ */
+export function structuralExtrema(candles) {
+  if (!Array.isArray(candles) || candles.length < 5) return null;
+  const highs = [];
+  const lows = [];
+  for (let index = 1; index < candles.length - 1; index += 1) {
+    const previous = candles[index - 1]; const current = candles[index]; const next = candles[index + 1];
+    const high = finiteOrNull(current?.high); const low = finiteOrNull(current?.low);
+    const previousHigh = finiteOrNull(previous?.high); const previousLow = finiteOrNull(previous?.low);
+    const nextHigh = finiteOrNull(next?.high); const nextLow = finiteOrNull(next?.low);
+    const timestamp = finiteOrNull(current?.startTime);
+    if ([high, low, previousHigh, previousLow, nextHigh, nextLow, timestamp].some((value) => value === null)) continue;
+    if (high > previousHigh && high >= nextHigh) highs.push({ t: timestamp, p: rounded(high, 10) });
+    if (low < previousLow && low <= nextLow) lows.push({ t: timestamp, p: rounded(low, 10) });
+  }
+  if (highs.length < 2 || lows.length < 2) return null;
+  return Object.freeze({ highs: Object.freeze(highs.slice(-2)), lows: Object.freeze(lows.slice(-2)) });
+}
+
+/**
+ * Classify structure only from extrema sequences. Without two highs and two
+ * lows, the answer is UNKNOWN rather than an EMA-derived guess.
+ */
+export function priceStructure(candles) {
+  const extrema = structuralExtrema(candles);
+  if (extrema === null) return Object.freeze({ label: 'UNKNOWN', extrema: null });
+  const [firstHigh, lastHigh] = extrema.highs;
+  const [firstLow, lastLow] = extrema.lows;
+  if (lastHigh.p > firstHigh.p && lastLow.p > firstLow.p) return Object.freeze({ label: 'HIGHER_HIGHS_HIGHER_LOWS', extrema });
+  if (lastHigh.p < firstHigh.p && lastLow.p < firstLow.p) return Object.freeze({ label: 'LOWER_HIGHS_LOWER_LOWS', extrema });
+  return Object.freeze({ label: 'RANGE_OR_MIXED', extrema });
+}
+
+/** Normalize explicit Demo costs; missing data stays visibly unavailable. */
+function costModelContext(model) {
+  if (model === null || typeof model !== 'object') {
+    return Object.freeze({ status: 'UNAVAILABLE' });
+  }
+  const entryFeeRate = finiteOrNull(model.entryFeeRate);
+  const exitFeeRate = finiteOrNull(model.exitFeeRate);
+  const slippageBps = finiteOrNull(model.slippageBps);
+  if (entryFeeRate === null || exitFeeRate === null || slippageBps === null
+    || entryFeeRate < 0 || exitFeeRate < 0 || slippageBps < 0) {
+    return Object.freeze({ status: 'UNAVAILABLE' });
+  }
+  return Object.freeze({
+    status: 'CONFIGURED',
+    entry_fee_rate: rounded(entryFeeRate, 8),
+    exit_fee_rate: rounded(exitFeeRate, 8),
+    slippage_bps: rounded(slippageBps, 4),
+    source: typeof model.source === 'string' ? model.source : 'explicit Demo configuration',
+  });
+}
+
+/**
+ * A gated entry request must retain the same granular series that produced its
+ * setup. The gate supports only M1/M3/M5; accepting a different or unavailable
+ * series here would let a caller label an unverified setup as a candidate.
+ *
+ * @param {Record<string, unknown>} snapshot
+ * @returns {string | null}
+ */
+function protectedEntryTimeframe(snapshot) {
+  const entrySetup = snapshot?.entrySetup;
+  if (entrySetup === null || typeof entrySetup !== 'object' || typeof entrySetup.timeframe !== 'string') return null;
+  return entrySetup.timeframe;
+}
+
 /**
  * Build one symbol block for one ladder step.
  *
- * @param {{ symbol: string, snapshot: Record<string, unknown> }} entry
+ * @param {{ symbol: string, snapshot: Record<string, unknown>, protectedTimeframe: string | null }} entry
  * @param {readonly object[]} timeframes ordered timeframe list to attempt
  * @param {typeof REDUCTION_LADDER[number]} step
  * @returns {{ block: Record<string, unknown>, usedTimeframes: string[] }}
@@ -209,6 +300,12 @@ function buildSymbolBlock(entry, timeframes, step) {
   else {
     const preferred = available.includes('60') ? '60' : available.includes('15') ? '15' : available[0];
     selected = preferred === undefined ? [] : [preferred];
+  }
+  // A candidate's granular trigger evidence is non-droppable. Reduction may
+  // remove other symbols or slower context, but must never turn an M1/M3/M5
+  // request into H1/H4-only context.
+  if (entry.protectedTimeframe !== null && !selected.includes(entry.protectedTimeframe)) {
+    selected = [...selected, entry.protectedTimeframe];
   }
   // `timeframes` is the caller's requested order; intersect without re-sorting.
   const ordered = timeframes.filter((timeframe) => selected.includes(timeframe));
@@ -232,6 +329,18 @@ function buildSymbolBlock(entry, timeframes, step) {
     }
     if (step.trend) compact.trend = summary.trend;
     if (step.volume) compact.volume_quote = summary.volume_quote;
+    // Entry evidence survives every reduction step. Eight timestamped candles
+    // let the Trader verify each M1/M3/M5 setup's trigger against its declared
+    // support/resistance without receiving unbounded history. Higher timeframes
+    // remain numeric context only.
+    compact.ohlcv = ['1', '3', '5'].includes(timeframe) ? compactCandles(series.get(timeframe), 8) : null;
+    if (step.extras) {
+      // M15/H1/H4 remain context summaries with observable levels.
+      compact.levels = observableLevels(series.get(timeframe));
+      const structure = priceStructure(series.get(timeframe));
+      compact.structure = structure.label;
+      compact.structure_extrema = structure.extrema;
+    }
     compact.bars = summary.bars;
     stats[timeframe] = compact;
   }
@@ -243,7 +352,28 @@ function buildSymbolBlock(entry, timeframes, step) {
     bid !== null && ask !== null && bid > 0 ? rounded(((ask - bid) / bid) * 10000, 2) : null;
 
   /** @type {Record<string, unknown>} */
-  const block = { symbol, price, bid, ask, spread_bps: spreadBps };
+  const block = { symbol, price, bid, ask, spread_bps: spreadBps,
+    liquidity: { turnover_24h_usd: rounded(snapshot?.turnover24hUsd ?? snapshot?.turnover24h, 2), volume: rounded(snapshot?.volume, 6) } };
+
+  // The prefilter supplies only observable, bounded entry evidence.  It is
+  // carried into the assembled request so the Trader can verify the same setup
+  // that admitted this symbol rather than inferring an unavailable trigger.
+  const entrySetup = snapshot?.entrySetup;
+  if (entrySetup !== null && typeof entrySetup === 'object'
+    && typeof entrySetup.name === 'string' && typeof entrySetup.direction === 'string'
+    && typeof entrySetup.timeframe === 'string') {
+    const evidence = entrySetup.evidence;
+    block.entry_setup = {
+      name: entrySetup.name,
+      direction: entrySetup.direction,
+      timeframe: entrySetup.timeframe,
+      evidence: evidence !== null && typeof evidence === 'object' ? {
+        trigger: typeof evidence.trigger === 'string' ? evidence.trigger : null,
+        support: rounded(evidence.support, 10), resistance: rounded(evidence.resistance, 10),
+        invalidation: rounded(evidence.invalidation, 10),
+      } : null,
+    };
+  }
 
   if (step.extras) {
     block.funding_rate = rounded(snapshot?.fundingRate, 8);
@@ -265,6 +395,7 @@ function buildSymbolBlock(entry, timeframes, step) {
  * @property {number} [maxBytes] hard cap on the serialized payload (default 16 KB)
  * @property {number} [maxSymbols] ranked symbol count (default 10)
  * @property {readonly string[]} [timeframes] preferred timeframe order
+ * @property {{ entryFeeRate?: number, exitFeeRate?: number, slippageBps?: number, source?: string, reason?: string }} [costModel]
  * @property {() => number} [now] injectable clock (epoch ms)
  */
 
@@ -306,7 +437,7 @@ export function buildTraderContext(input) {
   }
   const clock = typeof input.now === 'function' ? input.now : () => Date.now();
 
-  /** @type {{ symbol: string, snapshot: Record<string, unknown> }[]} */
+  /** @type {{ symbol: string, snapshot: Record<string, unknown>, protectedTimeframe: string | null }[]} */
   const entries = [];
   const seen = new Set();
   for (const snapshot of snapshots) {
@@ -320,7 +451,20 @@ export function buildTraderContext(input) {
     }
     if (seen.has(symbol)) continue;
     seen.add(symbol);
-    entries.push({ symbol, snapshot: raw });
+    const entryTimeframe = protectedEntryTimeframe(raw);
+    if (entryTimeframe !== null) {
+      if (!['1', '3', '5'].includes(entryTimeframe)) {
+        throw new ConfigError('buildTraderContext entry setup timeframe must be M1, M3, or M5', {
+          field: 'entrySetup.timeframe', value: entryTimeframe,
+        });
+      }
+      if (!requestedTimeframes.includes(entryTimeframe) || !candleSeriesByTimeframe(raw).has(entryTimeframe)) {
+        throw new ConfigError('buildTraderContext candidate entry evidence is unavailable', {
+          field: 'entrySetup.timeframe', value: entryTimeframe,
+        });
+      }
+    }
+    entries.push({ symbol, snapshot: raw, protectedTimeframe: entryTimeframe });
   }
 
   const ranked = rankSymbols(entries);
@@ -341,10 +485,10 @@ export function buildTraderContext(input) {
 
   // Build every ladder step once, at full symbol count. The measurement loop
   // below walks symbol count OUTSIDE and ladder steps INSIDE, so tightening the
-  // cap sheds per-symbol detail (extra fields → extra timeframes → instrument
-  // limits) before it sheds a whole instrument. TOP-N coverage is the point of
-  // the ranked universe: an instrument missing from the context cannot be
-  // decided on at all, while a slightly coarser summary of one can.
+  // cap sheds per-symbol detail (extra fields → non-entry timeframes →
+  // instrument limits) before it sheds a whole instrument. Candidate entry
+  // evidence is protected at every step; if it cannot fit, the builder fails
+  // closed rather than sending the Trader a different, unverified context.
   const ladderBlocks = REDUCTION_LADDER.map((step) => {
     /** @type {string[]} */
     const omittedTimeframes = [];
@@ -369,6 +513,7 @@ export function buildTraderContext(input) {
       /** Content is what the id is a hash OF; the id itself is not hashed. */
       const content = {
         schema_version: TRADER_CONTEXT_SCHEMA_VERSION,
+        cost_model: costModelContext(input.costModel),
         // `truncated` means "information was removed to fit the cap", not
         // "the universe is bigger than the ranked window" — that is what
         // `universe_size` is for.

@@ -18,6 +18,7 @@ import { createOpsControl } from '../src/ops/control.mjs';
 import { createCodexCliTransport } from '../src/providers/codex/codex-cli-transport.mjs';
 import { loadTraderProviderConfig } from '../src/config/codex.mjs';
 import { createTraderDecisionServiceFromConfig } from '../src/ai/trader-decision-service.mjs';
+import { loadTraderSkills } from '../src/ai/trader-skills.mjs';
 import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
 import { createKillSwitch } from '../src/risk/kill-switch.mjs';
 import { createLogger } from '../src/util/logger.mjs';
@@ -25,11 +26,32 @@ import { NetworkError } from '../src/errors/taxonomy.mjs';
 
 export const DEMO_MARKET_STEP_TIMEOUT_MS = 75_000;
 
+/**
+ * Build the only cost model the Demo Trader may rely on. Fees come from the
+ * existing explicit simulation configuration; slippage is unavailable until an
+ * operator supplies PAPER_SLIPPAGE_BPS. This makes no claim about actual costs.
+ */
+export function createDemoCostModel(paper) {
+  if (!paper?.costAssumptionsExplicit) {
+    return Object.freeze({ reason: 'PAPER_TAKER_FEE_RATE, PAPER_EXIT_FEE_RATE, and PAPER_SLIPPAGE_BPS must all be explicitly configured; synthetic simulator defaults are not decision-cost assumptions.' });
+  }
+  if (!Number.isFinite(paper.takerFeeRate) || !Number.isFinite(paper.exitFeeRate) || !Number.isFinite(paper.slippageBps)) {
+    return Object.freeze({ reason: 'Explicit Demo cost assumptions are incomplete or invalid.' });
+  }
+  return Object.freeze({
+    entryFeeRate: paper.takerFeeRate,
+    exitFeeRate: paper.exitFeeRate,
+    slippageBps: paper.slippageBps,
+    source: 'PAPER_TAKER_FEE_RATE, PAPER_EXIT_FEE_RATE, PAPER_SLIPPAGE_BPS (explicit Demo assumptions)',
+  });
+}
+
 /** Resolve the only permitted controlled source without changing the default Codex path. */
-export async function createDemoTrader({ config, providerConfig, transport, journal, logger, readArtifact = readFile, createCodexTrader = createTraderDecisionServiceFromConfig }) {
+export async function createDemoTrader({ config, providerConfig, transport, journal, logger, readArtifact = readFile, createCodexTrader = createTraderDecisionServiceFromConfig, loadSkills = loadTraderSkills }) {
   const controlledFile = config.engine.demoControlledVerdictFile;
   if (controlledFile === '') {
-    return { trader: createCodexTrader({ config: providerConfig, transport, journal, logger, callPurpose: config.engine.callPurpose }), name: `codex:${providerConfig.model}` };
+    const skills = await loadSkills();
+    return { trader: createCodexTrader({ config: providerConfig, transport, journal, logger, skills, callPurpose: config.engine.callPurpose }), name: `codex:${providerConfig.model}` };
   }
   if (config.tradingMode !== 'DEMO') throw new Error('DEMO_CONTROLLED_VERDICT_FILE is DEMO-only; refusing non-DEMO execution.');
   const artifact = JSON.parse(await readArtifact(controlledFile, 'utf8'));
@@ -182,7 +204,7 @@ export async function runDemoLoop(dependencies = {}) {
     // scan behavior but never bypasses the budget gate.
     const gate = config.engine.preScreenEnabled === false ? null : (dependencies.gate ?? createMarketGate({
       store: createFingerprintStore(resolve(config.engine.fingerprintFile)),
-      limits: { entryMinSpacingMs: config.engine.entryMinSpacingMs },
+      limits: { entryMinSpacingMs: config.engine.entryMinSpacingMs, entryTimeframes: ['1', '3', '5'] },
     }));
     const engine = createTradingEngine({
       session,
@@ -192,7 +214,10 @@ export async function runDemoLoop(dependencies = {}) {
       purpose: config.engine.callPurpose,
       paused: () => opsControl.isPaused(),
       maxSnapshotAgeMs: config.engine.snapshotMaxAgeMs,
-      fees: { entryRate: 0, exitRate: 0 },
+      // Align deterministic break-even math with the fee assumptions supplied
+      // in the Trader context. Slippage remains decision-time only.
+      fees: { entryRate: config.paper.takerFeeRate, exitRate: config.paper.exitFeeRate },
+      costModel: createDemoCostModel(config.paper),
       budget: {
         maxCallsPerHour: config.engine.maxCallsPerHour,
         maxCallsPerDay: config.engine.maxCallsPerDay,

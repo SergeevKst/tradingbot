@@ -18,6 +18,15 @@ function accountingCost(cost) {
   return finite(cost?.input) + finite(cost?.output);
 }
 
+function actualCost(cost) {
+  if (Number.isFinite(cost?.actual_input) || Number.isFinite(cost?.actual_output)) {
+    return finite(cost.actual_input) + finite(cost.actual_output);
+  }
+  // Legacy/provider-error telemetry has no separately labelled actual value.
+  // Preserve the fallback rather than inventing a provider measurement.
+  return accountingCost(cost);
+}
+
 /**
  * Purpose routing (Demo-ops v1, AC7 owner correction 2026-12-03): total daily
  * AI spend never increases. The global caps (`maxCallsPerDay`, `maxCostPerDay`)
@@ -64,6 +73,7 @@ export function replayEngineBudget(events, now = Date.now()) {
     attempts.push({
       at,
       cost: accountingCost(cost),
+      actualCost: actualCost(cost),
       purpose: normalizeCallPurpose(event?.metadata?.purpose),
       kind: normalizeCallKind(event?.metadata?.call_kind),
     });
@@ -75,7 +85,11 @@ export function replayEngineBudget(events, now = Date.now()) {
     // Aggregate fields keep their historical meaning: totals across purposes.
     hourlyCalls: attempts.filter((entry) => entry.at >= hourAgo).length,
     dailyCalls: todays.length,
+    // `dailyCost` is the historical estimate-ledger alias. Explicit counters
+    // stop status/reporting from calling provider telemetry the configured cap.
     dailyCost: todays.reduce((sum, entry) => sum + entry.cost, 0),
+    estimatedDailyCost: todays.reduce((sum, entry) => sum + entry.cost, 0),
+    actualDailyCost: todays.reduce((sum, entry) => sum + entry.actualCost, 0),
     // Per-purpose sub-lanes inside the unchanged global total (AC7).
     opsCalls: lane(CALL_PURPOSE.OPS).length,
     testCalls: lane(CALL_PURPOSE.TEST).length,
@@ -108,7 +122,7 @@ export function replayEngineBudget(events, now = Date.now()) {
  * @param {{ maxCallsPerHour?: number, maxCallsPerDay?: number, maxCostPerDay?: number,
  *   testMaxCallsPerDay?: number, opsMaxCallsPerDay?: number,
  *   maxEntryCallsPerDay?: number, entryMinSpacingMs?: number } | null | undefined} limits
- * @param {{ purpose?: string, kind?: string, nowMs?: number }} [options]
+ * @param {{ purpose?: string, kind?: string, nowMs?: number, nextEstimatedCost?: number }} [options]
  */
 export function budgetRefusal(budget, limits, options = {}) {
   if (!limits) return null;
@@ -125,7 +139,8 @@ export function budgetRefusal(budget, limits, options = {}) {
     const opsCalls = Number.isFinite(budget.opsCalls) ? budget.opsCalls : budget.dailyCalls;
     if (Number.isFinite(opsCap) && opsCalls >= opsCap) return 'OPS_DAILY_CAP';
   }
-  if (Number.isFinite(limits.maxCostPerDay) && budget.dailyCost >= limits.maxCostPerDay) return 'DAILY_COST_CAP';
+  const nextEstimatedCost = finite(options.nextEstimatedCost);
+  if (Number.isFinite(limits.maxCostPerDay) && (budget.dailyCost >= limits.maxCostPerDay || budget.dailyCost + nextEstimatedCost > limits.maxCostPerDay)) return 'DAILY_COST_CAP';
   // Goal 5: the entry-analysis share may never eat the service reserve. Only
   // position upkeep and explicit operator audits (kind 'service') unlock it.
   // The per-symbol cooldown (budget v1.2) is enforced by the market gate, not
