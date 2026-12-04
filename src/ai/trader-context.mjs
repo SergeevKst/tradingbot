@@ -37,7 +37,7 @@ import { canonicalizeJson, sha256Hex } from '../config/jcs.mjs';
 import { summarizeCandles } from './indicators.mjs';
 
 /** Version of the context payload shape. */
-export const TRADER_CONTEXT_SCHEMA_VERSION = '3';
+export const TRADER_CONTEXT_SCHEMA_VERSION = '4';
 
 /** Default hard cap on the serialized context, in bytes (16 KB). */
 export const DEFAULT_TRADER_CONTEXT_BYTES = 16 * 1024;
@@ -206,11 +206,41 @@ function observableLevels(candles) {
   return Object.freeze({ support: rounded(Math.min(...lows), 10), resistance: rounded(Math.max(...highs), 10) });
 }
 
-function priceStructure(summary, candles) {
-  if (!Array.isArray(candles) || candles.length < 3 || summary.trend === null) return null;
-  if (summary.trend === 'UP') return 'HIGHER_HIGHS_HIGHER_LOWS';
-  if (summary.trend === 'DOWN') return 'LOWER_HIGHS_LOWER_LOWS';
-  return 'RANGE_OR_MIXED';
+/**
+ * Return the last two observable swing highs and lows. A trend label or EMA
+ * direction is deliberately not evidence of price structure: only ordered
+ * extrema may establish HH/HL or LH/LL.
+ */
+export function structuralExtrema(candles) {
+  if (!Array.isArray(candles) || candles.length < 5) return null;
+  const highs = [];
+  const lows = [];
+  for (let index = 1; index < candles.length - 1; index += 1) {
+    const previous = candles[index - 1]; const current = candles[index]; const next = candles[index + 1];
+    const high = finiteOrNull(current?.high); const low = finiteOrNull(current?.low);
+    const previousHigh = finiteOrNull(previous?.high); const previousLow = finiteOrNull(previous?.low);
+    const nextHigh = finiteOrNull(next?.high); const nextLow = finiteOrNull(next?.low);
+    const timestamp = finiteOrNull(current?.startTime);
+    if ([high, low, previousHigh, previousLow, nextHigh, nextLow, timestamp].some((value) => value === null)) continue;
+    if (high > previousHigh && high >= nextHigh) highs.push({ t: timestamp, p: rounded(high, 10) });
+    if (low < previousLow && low <= nextLow) lows.push({ t: timestamp, p: rounded(low, 10) });
+  }
+  if (highs.length < 2 || lows.length < 2) return null;
+  return Object.freeze({ highs: Object.freeze(highs.slice(-2)), lows: Object.freeze(lows.slice(-2)) });
+}
+
+/**
+ * Classify structure only from extrema sequences. Without two highs and two
+ * lows, the answer is UNKNOWN rather than an EMA-derived guess.
+ */
+export function priceStructure(candles) {
+  const extrema = structuralExtrema(candles);
+  if (extrema === null) return Object.freeze({ label: 'UNKNOWN', extrema: null });
+  const [firstHigh, lastHigh] = extrema.highs;
+  const [firstLow, lastLow] = extrema.lows;
+  if (lastHigh.p > firstHigh.p && lastLow.p > firstLow.p) return Object.freeze({ label: 'HIGHER_HIGHS_HIGHER_LOWS', extrema });
+  if (lastHigh.p < firstHigh.p && lastLow.p < firstLow.p) return Object.freeze({ label: 'LOWER_HIGHS_LOWER_LOWS', extrema });
+  return Object.freeze({ label: 'RANGE_OR_MIXED', extrema });
 }
 
 /** Normalize explicit Demo costs; missing data stays visibly unavailable. */
@@ -278,13 +308,17 @@ function buildSymbolBlock(entry, timeframes, step) {
     }
     if (step.trend) compact.trend = summary.trend;
     if (step.volume) compact.volume_quote = summary.volume_quote;
-    // Entry evidence survives every reduction step; it is a two-candle compact
-    // sequence for M1/M3/M5, while higher timeframes are deliberately context.
-    compact.ohlcv = ['1', '3', '5'].includes(timeframe) ? compactCandles(series.get(timeframe), 2) : null;
+    // Entry evidence survives every reduction step. Eight timestamped candles
+    // let the Trader verify each M1/M3/M5 setup's trigger against its declared
+    // support/resistance without receiving unbounded history. Higher timeframes
+    // remain numeric context only.
+    compact.ohlcv = ['1', '3', '5'].includes(timeframe) ? compactCandles(series.get(timeframe), 8) : null;
     if (step.extras) {
       // M15/H1/H4 remain context summaries with observable levels.
       compact.levels = observableLevels(series.get(timeframe));
-      compact.structure = priceStructure(summary, series.get(timeframe));
+      const structure = priceStructure(series.get(timeframe));
+      compact.structure = structure.label;
+      compact.structure_extrema = structure.extrema;
     }
     compact.bars = summary.bars;
     stats[timeframe] = compact;

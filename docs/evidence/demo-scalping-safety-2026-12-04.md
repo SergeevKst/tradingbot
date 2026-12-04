@@ -28,9 +28,12 @@ No genuine provider call was made for this report.
 
 ## Strategy and data contract
 
-The request context now has a compact decision-time data contract: two timestamped
+The request context now has a compact decision-time data contract: eight timestamped
 OHLCV candles for each available entry timeframe (M1/M3/M5), observable rolling
-support/resistance and structure labels when the retained context level permits,
+support/resistance and structure labels with the two confirming swing highs/lows
+when the retained context level permits. `HIGHER_HIGHS_HIGHER_LOWS` and
+`LOWER_HIGHS_LOWER_LOWS` are emitted only when those ordered extrema sequences
+exist; otherwise the structure is `UNKNOWN`, never an EMA-direction inference.
 plus volatility summaries, spread, turnover/volume liquidity and explicit nulls.
 M15/H1/H4 remain context summaries. The production gate evaluates entry setups
 in deterministic M1 → M3 → M5 order and never treats an M15/H1/H4-only pattern
@@ -76,13 +79,21 @@ The 31 accepted overnight records remain a separate diagnostic: all were NO_TRAD
   where supplied; legacy records fall back to their historical accounting fields.
   This is token telemetry, not USD billing.
 
-Codex overhead limitation: the request estimate cannot include opaque CLI/harness
-context. The audit measured 30,230 estimate tokens versus 377,424 actual/context
-telemetry on Dec-03 and 14,935 versus 180,118 on Dec-04. The fix prevents cap
-overshoot in the estimate ledger; it cannot guarantee provider-billed-token or USD
-containment without provider usage/invoice telemetry. Prompt skills improve
-competence but add prompt bytes; no genuine-call latency measurement was performed
-while paused.
+Codex token measurement: `buildTelemetryRecord` stores the exact serialized
+`context_bytes` and `prompt_bytes`, a reproducible input estimate
+`ceil(UTF-8 prompt bytes / 4)`, and provider-reported `actual_input` /
+`actual_output` when the CLI emits `turn.completed.usage`. The admission estimate
+is that exact assembled input estimate plus the existing 1,024-token output
+reservation. Therefore no exact pre-execution consumption number exists: opaque
+CLI/harness context, tokenizer behavior, cache accounting, and generated output
+are only known after execution. The current estimated budget is an admission
+envelope, not a guarantee or cap on actual Codex tokens. Reproducible fixture
+measurement (TOP-10, all three reviewed skills, default 16 KiB context cap) is
+9,851 context bytes, 19,007 assembled prompt bytes, 4,752 estimated input tokens
+and a 1,024-token output reservation: 5,776 estimated admission tokens. This is
+not a provider-token measurement. The audit measured 30,230 estimated versus
+377,424 actual/context telemetry on Dec-03 and 14,935 versus 180,118 on Dec-04.
+No budget was increased, and no genuine provider call was made while paused.
 
 ## Verification
 

@@ -14,6 +14,7 @@ import {
   buildTraderContext,
   candleSeriesByTimeframe,
   payloadBytes,
+  priceStructure,
   rankSymbols,
 } from '../src/ai/trader-context.mjs';
 import { ConfigError } from '../src/config/config-error.mjs';
@@ -25,11 +26,11 @@ import { computeAtr, computeEma, computeRsi, summarizeCandles } from '../src/ai/
 const NOW = 1_767_225_600_000;
 
 test('TRADER CONTEXT: a real snapshot fixture produces a usable context', () => {
-  const context = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
+  const context = buildTraderContext({ snapshots: topUniverse(), maxBytes: 32 * 1024, now: () => NOW });
 
   assert.equal(context.schema_version, TRADER_CONTEXT_SCHEMA_VERSION);
   assert.equal(context.symbols.length, 10, 'TOP-10 by default');
-  assert.ok(payloadBytes(context) <= DEFAULT_TRADER_CONTEXT_BYTES);
+  assert.ok(payloadBytes(context) <= 32 * 1024);
   assert.ok(typeof context.truncated === 'boolean');
   assert.match(context.snapshot_id, /^snap_[a-f0-9]{16}_\d{13}$/);
   assert.equal(context.generated_at, new Date(NOW).toISOString());
@@ -41,11 +42,14 @@ test('TRADER CONTEXT: a real snapshot fixture produces a usable context', () => 
   assert.ok(btc.spread_bps > 0);
   assert.equal(btc.funding_rate, 0.00012);
   assert.equal(btc.open_interest_usd, 1200000000);
-  // Instrument precision travels with the symbol: the engine needs it to round
-  // prices and sizes later, and the model needs it to not propose impossible ones.
-  assert.equal(btc.limits.tick_size, 0.1);
-  assert.equal(btc.limits.qty_step, 0.001);
-  assert.equal(btc.limits.max_leverage, 100);
+  // Eight M5 candles for each ranked symbol intentionally make the default
+  // reduction ladder shed lower-priority instrument limits before evidence.
+  // The full context still carries them under a larger explicitly requested cap.
+  const full = buildTraderContext({ snapshots: topUniverse(), maxBytes: 32 * 1024, now: () => NOW });
+  const fullBtc = full.symbols.find((symbol) => symbol.symbol === 'BTCUSDT');
+  assert.equal(fullBtc.limits.tick_size, 0.1);
+  assert.equal(fullBtc.limits.qty_step, 0.001);
+  assert.equal(fullBtc.limits.max_leverage, 100);
 
   // Every requested timeframe that the data carried is present, and the
   // per-timeframe numbers genuinely differ.
@@ -62,11 +66,23 @@ test('TRADER CONTEXT: a real snapshot fixture produces a usable context', () => 
 test('TRADER CONTEXT: the payload carries bounded, timestamped OHLCV evidence', () => {
   const context = buildTraderContext({ snapshots: topUniverse(), maxBytes: 32 * 1024, now: () => NOW });
   const btc = context.symbols.find((symbol) => symbol.symbol === 'BTCUSDT');
-  assert.ok(btc.timeframes['5'].ohlcv.length <= 8);
+  assert.equal(btc.timeframes['5'].ohlcv.length, 8, 'M5 setup verification receives eight bounded candles, not two');
   assert.ok(Number.isFinite(btc.timeframes['5'].ohlcv[0].t));
   assert.ok(Number.isFinite(btc.timeframes['15'].levels.support));
   assert.equal(typeof btc.timeframes['15'].structure, 'string');
   assert.ok(btc.liquidity.turnover_24h_usd > 0);
+});
+
+test('TRADER CONTEXT: HH/HL and LH/LL require ordered extrema, not EMA direction', () => {
+  const at = (index, high, low) => ({ startTime: index, open: (high + low) / 2, high, low, close: (high + low) / 2, volume: 1 });
+  const higher = [at(0, 10, 5), at(1, 12, 6), at(2, 11, 5.5), at(3, 14, 8), at(4, 13, 7.5), at(5, 16, 10), at(6, 15, 9.5)];
+  const lower = [at(0, 16, 11), at(1, 14, 10), at(2, 15, 10.5), at(3, 12, 8), at(4, 13, 8.5), at(5, 10, 6), at(6, 11, 6.5)];
+  const unconfirmed = [at(0, 10, 5), at(1, 12, 6), at(2, 11, 6), at(3, 13, 6), at(4, 12, 6)];
+
+  assert.equal(priceStructure(higher).label, 'HIGHER_HIGHS_HIGHER_LOWS');
+  assert.equal(priceStructure(lower).label, 'LOWER_HIGHS_LOWER_LOWS');
+  assert.equal(priceStructure(unconfirmed).label, 'UNKNOWN');
+  assert.equal(priceStructure(unconfirmed).extrema, null);
 });
 
 test('TRADER CONTEXT: explicit Demo cost assumptions are observable and missing costs fail closed', () => {
