@@ -76,7 +76,7 @@ export function replayTradingEngine(events) {
  * @param {{
  *  session: object, marketData: { getSnapshots: () => Promise<object[]> }, trader: { decide: Function },
  *  journal?: { record: Function }, fees?: object, now?: () => number,
- *  maxSnapshotAgeMs?: number, minSnapshots?: number, contextMaxSymbols?: number, logger?: object,
+ *  maxSnapshotAgeMs?: number, minSnapshots?: number, contextMaxSymbols?: number, costModel?: object, logger?: object,
  *  sleep?: (ms: number) => Promise<void>, random?: () => number,
  *  beforeCycle?: () => Promise<void>, beforeSubmit?: () => Promise<void>,
  *  budget?: { maxCallsPerHour?: number, maxCallsPerDay?: number, maxCostPerDay?: number }
@@ -214,7 +214,7 @@ export function createTradingEngine(options) {
       // an entry scan is an entry call. Both are accounted inside the single
       // global daily cap, and entry calls respect the share/spacing gates.
       const callKind = position !== null ? 'service' : 'entry';
-      context = buildTraderContext({ snapshots, maxSymbols: options.contextMaxSymbols ?? 10, now });
+      context = buildTraderContext({ snapshots, maxSymbols: options.contextMaxSymbols ?? 10, costModel: options.costModel, now });
       // Reserve the *next* request's assembled prompt estimate before the
       // provider can be reached.  A cap is an admission envelope, not merely a
       // post-hoc alarm: admitting a request that crosses it is an overshoot.

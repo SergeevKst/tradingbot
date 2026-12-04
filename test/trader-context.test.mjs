@@ -69,6 +69,19 @@ test('TRADER CONTEXT: the payload carries bounded, timestamped OHLCV evidence', 
   assert.ok(btc.liquidity.turnover_24h_usd > 0);
 });
 
+test('TRADER CONTEXT: explicit Demo cost assumptions are observable and missing costs fail closed', () => {
+  const configured = buildTraderContext({
+    snapshots: topUniverse(), now: () => NOW,
+    costModel: { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1, source: 'test configuration' },
+  });
+  assert.deepEqual(configured.cost_model, {
+    status: 'CONFIGURED', entry_fee_rate: 0.001, exit_fee_rate: 0.001, slippage_bps: 1, source: 'test configuration',
+  });
+
+  const unavailable = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
+  assert.equal(unavailable.cost_model.status, 'UNAVAILABLE');
+});
+
 test('TRADER CONTEXT: the snapshot id is deterministic and content-addressed', () => {
   const first = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
   const second = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });

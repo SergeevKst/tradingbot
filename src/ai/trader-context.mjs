@@ -37,7 +37,7 @@ import { canonicalizeJson, sha256Hex } from '../config/jcs.mjs';
 import { summarizeCandles } from './indicators.mjs';
 
 /** Version of the context payload shape. */
-export const TRADER_CONTEXT_SCHEMA_VERSION = '2';
+export const TRADER_CONTEXT_SCHEMA_VERSION = '3';
 
 /** Default hard cap on the serialized context, in bytes (16 KB). */
 export const DEFAULT_TRADER_CONTEXT_BYTES = 16 * 1024;
@@ -213,6 +213,27 @@ function priceStructure(summary, candles) {
   return 'RANGE_OR_MIXED';
 }
 
+/** Normalize explicit Demo costs; missing data stays visibly unavailable. */
+function costModelContext(model) {
+  if (model === null || typeof model !== 'object') {
+    return Object.freeze({ status: 'UNAVAILABLE' });
+  }
+  const entryFeeRate = finiteOrNull(model.entryFeeRate);
+  const exitFeeRate = finiteOrNull(model.exitFeeRate);
+  const slippageBps = finiteOrNull(model.slippageBps);
+  if (entryFeeRate === null || exitFeeRate === null || slippageBps === null
+    || entryFeeRate < 0 || exitFeeRate < 0 || slippageBps < 0) {
+    return Object.freeze({ status: 'UNAVAILABLE' });
+  }
+  return Object.freeze({
+    status: 'CONFIGURED',
+    entry_fee_rate: rounded(entryFeeRate, 8),
+    exit_fee_rate: rounded(exitFeeRate, 8),
+    slippage_bps: rounded(slippageBps, 4),
+    source: typeof model.source === 'string' ? model.source : 'explicit Demo configuration',
+  });
+}
+
 /**
  * Build one symbol block for one ladder step.
  *
@@ -319,6 +340,7 @@ function buildSymbolBlock(entry, timeframes, step) {
  * @property {number} [maxBytes] hard cap on the serialized payload (default 16 KB)
  * @property {number} [maxSymbols] ranked symbol count (default 10)
  * @property {readonly string[]} [timeframes] preferred timeframe order
+ * @property {{ entryFeeRate?: number, exitFeeRate?: number, slippageBps?: number, source?: string, reason?: string }} [costModel]
  * @property {() => number} [now] injectable clock (epoch ms)
  */
 
@@ -423,6 +445,7 @@ export function buildTraderContext(input) {
       /** Content is what the id is a hash OF; the id itself is not hashed. */
       const content = {
         schema_version: TRADER_CONTEXT_SCHEMA_VERSION,
+        cost_model: costModelContext(input.costModel),
         // `truncated` means "information was removed to fit the cap", not
         // "the universe is bigger than the ranked window" — that is what
         // `universe_size` is for.

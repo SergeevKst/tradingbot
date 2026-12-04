@@ -38,7 +38,7 @@ function snapshot(symbol = 'BTCUSDT', trend = 0.002) {
   };
 }
 
-function harness({ events = [], trader, gate, budget, paused = null, position = null, snapshots = [snapshot()], scanFails = false } = {}) {
+function harness({ events = [], trader, gate, budget, paused = null, position = null, snapshots = [snapshot()], scanFails = false, costModel } = {}) {
   const session = {
     mode: 'PAPER',
     journal: { record: async (event) => events.push(event), read: async () => ({ events, skippedTail: false }) },
@@ -57,6 +57,7 @@ function harness({ events = [], trader, gate, budget, paused = null, position = 
     gate,
     budget,
     paused,
+    costModel,
     now: () => NOW,
     fees: { entryRate: 0, exitRate: 0 },
   });
@@ -70,6 +71,23 @@ function countingTrader(outcome = { ok: false, status: 'NO_TRADE' }) {
   const calls = [];
   return { calls, decide: async (request) => { calls.push(request); return { ...outcome, telemetry: null }; } };
 }
+
+test('AC2 cost contract: assembled Trader request carries configured costs and absent costs stay fail-closed', async () => {
+  const configuredTrader = countingTrader();
+  const configured = harness({
+    trader: configuredTrader,
+    costModel: { entryFeeRate: 0.001, exitFeeRate: 0.001, slippageBps: 1, source: 'test Demo assumptions' },
+  });
+  await configured.engine.cycle();
+  assert.deepEqual(configuredTrader.calls[0].context.cost_model, {
+    status: 'CONFIGURED', entry_fee_rate: 0.001, exit_fee_rate: 0.001, slippage_bps: 1, source: 'test Demo assumptions',
+  });
+
+  const unavailableTrader = countingTrader();
+  const unavailable = harness({ trader: unavailableTrader });
+  await unavailable.engine.cycle();
+  assert.equal(unavailableTrader.calls[0].context.cost_model.status, 'UNAVAILABLE');
+});
 
 test('AC1 gate: repeated identical candidate snapshots skip with AI_SKIP_UNCHANGED and zero model calls', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ops-gate-'));
