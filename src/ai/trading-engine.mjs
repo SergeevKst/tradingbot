@@ -426,7 +426,17 @@ export function createTradingEngine(options) {
         return { status: 'GATED', events, entry: { status: skipped[0]?.reason ?? AI_SKIP.NO_SETUP, skipped: skipped.length } };
       }
       if (skipped.length > 0) await record(JOURNAL_EVENT.AI_DECISION_REJECTED, null, 'GATED_PARTIAL', { kind: 'gate_skip', skipped: skipped.length, analyzing: candidates.map((candidate) => candidate.snapshot.symbol) });
-      const entry = await askTrader(candidates.map((candidate) => candidate.snapshot));
+      // Preserve why a granular entry timeframe passed the deterministic gate
+      // in the actual outbound context.  This is advisory evidence only: the
+      // Trader still may return NO_TRADE and all risk admission remains below.
+      const entrySnapshots = candidates.map((candidate) => ({
+        ...candidate.snapshot,
+        entrySetup: {
+          name: candidate.setup, direction: candidate.direction, timeframe: candidate.timeframe,
+          evidence: candidate.evidence,
+        },
+      }));
+      const entry = await askTrader(entrySnapshots);
       // Commit analysis fingerprints only when the Trader call actually
       // happened. A budget refusal must NOT mark the state as analyzed — the
       // candidate stays eligible for analysis once budget reopens.

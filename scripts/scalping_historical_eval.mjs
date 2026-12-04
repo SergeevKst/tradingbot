@@ -22,7 +22,7 @@ for (let index = Math.max(split, 30); index + horizonBars < candles.length; inde
   // excluded from the request-shaped input. They are outcome-only data.
   const known = candles.slice(0, index);
   const last = known.at(-1).close;
-  const setup = detectPotentialSetup({ lastPrice: last, markPrice: last, bid: last * 0.99995, ask: last * 1.00005, turnover24hUsd: 1e9, fundingRate: 0, candleTimeframe: '15', candles: known, candlesByTimeframe: { '15': known } });
+  const setup = detectPotentialSetup({ lastPrice: last, markPrice: last, bid: last * 0.99995, ask: last * 1.00005, turnover24hUsd: 1e9, fundingRate: 0, candleTimeframe: '15', candles: known, candlesByTimeframe: { '15': known } }, { historicalEvaluation: true, entryTimeframes: ['15'] });
   if (!setup) continue;
   const exit = candles[index + horizonBars - 1].close;
   const gross = (exit - last) / last * (setup.direction === 'LONG' ? 1 : -1);

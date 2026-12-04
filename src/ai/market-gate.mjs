@@ -36,7 +36,10 @@ import { summarizeCandles } from './indicators.mjs';
 import { candleSeriesByTimeframe } from './trader-context.mjs';
 
 /** Bump when the bucket scheme changes so old fingerprints never compare equal. */
-export const GATE_SCHEMA_VERSION = 'demo-ops-gate-v1';
+export const GATE_SCHEMA_VERSION = 'demo-ops-gate-v2';
+
+/** Only these granular series may trigger an entry; slower series are context. */
+export const ENTRY_TIMEFRAMES = Object.freeze(['1', '3', '5']);
 
 /** Skip reason codes journaled by the engine. */
 export const AI_SKIP = Object.freeze({
@@ -84,8 +87,9 @@ function relBucket(value, ratio) {
  */
 export function gateMetrics(snapshot, primaryTimeframe = '15') {
   const series = candleSeriesByTimeframe(/** @type {Record<string, unknown>} */ (snapshot ?? {}));
-  const ordered = ['15', '5', '1', '3', '60', '240'].filter((tf) => tf === primaryTimeframe || series.has(tf));
-  const tf = ordered.includes(primaryTimeframe) ? primaryTimeframe : ordered[0] ?? null;
+  // This default is retained for context/service metrics. Entry detection always
+  // passes an explicit M1/M3/M5 timeframe and never promotes M15/H1/H4.
+  const tf = primaryTimeframe !== null && series.has(primaryTimeframe) ? primaryTimeframe : null;
   const candles = tf === null ? [] : series.get(tf) ?? [];
   const summary = summarizeCandles(candles);
   const price = finite(snapshot?.markPrice) ?? finite(snapshot?.lastPrice);
@@ -144,23 +148,21 @@ export function gateMetrics(snapshot, primaryTimeframe = '15') {
  * @returns {{ candidate: boolean, direction: 'LONG'|'SHORT'|null, reasons: readonly string[] }}
  */
 export function prescreenSnapshot(snapshot, limits = {}) {
-  const minTrendPct = finite(limits.minTrendPct) ?? 0.15;
-  const breakoutZonePct = finite(limits.breakoutZonePct) ?? 0.10;
   const maxSpreadBps = finite(limits.maxSpreadBps) ?? 25;
   const maxFundingAbs = finite(limits.maxFundingAbs) ?? 0.00075;
   const minTurnoverUsd = finite(limits.minTurnoverUsd) ?? 0;
   const minBars = Number.isSafeInteger(limits.minBars) && limits.minBars > 0 ? limits.minBars : 30;
-  const m = gateMetrics(snapshot, limits.primaryTimeframe);
+  const setup = detectPotentialSetup(snapshot, limits);
+  const m = gateMetrics(snapshot, setup?.timeframe ?? null);
   const reasons = [];
   if (m.price === null) reasons.push('NO_PRICE');
-  if (m.timeframe === null || m.bars < minBars) reasons.push('INSUFFICIENT_CANDLES');
+  if (m.timeframe === null || m.bars < minBars) reasons.push('INSUFFICIENT_ENTRY_CANDLES');
   if (m.spreadBps === null || m.spreadBps > maxSpreadBps) reasons.push('SPREAD_SANITY');
   if (m.turnover === null || m.turnover < minTurnoverUsd) reasons.push('LIQUIDITY_SANITY');
   if (m.fundingRate !== null && Math.abs(m.fundingRate) > maxFundingAbs) reasons.push('FUNDING_SANITY');
-  if (reasons.length > 0) return Object.freeze({ candidate: false, direction: null, reasons: Object.freeze(reasons) });
-  const setup = detectPotentialSetup(snapshot, limits);
   if (setup === null) reasons.push('NO_SETUP');
-  return Object.freeze({ candidate: setup !== null, direction: setup?.direction ?? null, setup: setup?.name ?? null, reasons: Object.freeze(reasons) });
+  if (reasons.length > 0) return Object.freeze({ candidate: false, direction: null, setup: null, reasons: Object.freeze(reasons) });
+  return Object.freeze({ candidate: true, direction: setup.direction, setup: setup.name, timeframe: setup.timeframe, evidence: setup.evidence, reasons: Object.freeze([]) });
 }
 
 /**
@@ -173,56 +175,50 @@ export function prescreenSnapshot(snapshot, limits = {}) {
  * is a hypothesis for the Trader to verify, never an execution instruction.
  */
 export function detectPotentialSetup(snapshot, limits = {}) {
-  const m = gateMetrics(snapshot, limits.primaryTimeframe);
   const series = candleSeriesByTimeframe(snapshot ?? {});
-  const candles = m.timeframe === null ? [] : series.get(m.timeframe) ?? [];
-  if (candles.length < 30 || m.rangePosition === null || m.emaTrendPct === null || m.trend === null) return null;
-  // A partial OHLCV row is unavailable evidence, not permission to infer a
-  // setup from the remaining fields. Refuse the whole decision-time window.
-  if (candles.some((candle) => ['open', 'high', 'low', 'close', 'volume'].some((field) => finite(candle?.[field]) === null))) return null;
-  const edge = finite(limits.breakoutZonePct) ?? 0.10;
-  const trendFloor = finite(limits.minTrendPct) ?? 0.15;
-  const tolerance = finite(limits.levelTolerancePct) ?? 0.002;
-  const last = candles.at(-1);
-  const previous = candles.at(-2);
-  // Exclude the last two bars: RETEST needs the penultimate bar to be able to
-  // close beyond a level that was observed before it. Including it would make
-  // `prevClose > resistance` impossible because its own high becomes resistance.
-  const prior = candles.slice(-22, -2);
-  const resistance = Math.max(...prior.map((c) => finite(c.high) ?? -Infinity));
-  const support = Math.min(...prior.map((c) => finite(c.low) ?? Infinity));
-  const close = finite(last?.close); const open = finite(last?.open);
-  const prevClose = finite(previous?.close);
-  const high = finite(last?.high); const low = finite(last?.low);
-  if ([resistance, support, close, open, prevClose, high, low].some((x) => x === null || !Number.isFinite(x)) || resistance <= support) return null;
-  const strongUp = m.trend === 'UP' && m.emaTrendPct >= trendFloor;
-  const strongDown = m.trend === 'DOWN' && m.emaTrendPct <= -trendFloor;
-  const near = (price, level) => Math.abs(price - level) / level <= tolerance;
-  const bullishBar = close > open; const bearishBar = close < open;
-
-  // Retest requires a prior close beyond the level, then a current touch and
-  // close back on the breakout side. It must precede generic BREAKOUT because a
-  // valid retest closes beyond the old level by definition.
-  if (strongUp && prevClose > resistance && low <= resistance * (1 + tolerance) && close >= resistance) return Object.freeze({ name: 'RETEST', direction: 'LONG' });
-  if (strongDown && prevClose < support && high >= support * (1 - tolerance) && close <= support) return Object.freeze({ name: 'RETEST', direction: 'SHORT' });
-  // A pullback is a counter candle followed by a trend-side recovery. The
-  // longer EMA supplies context; its current close need not sit mid-range,
-  // because a shallow pullback can happen near a continuing range edge.
-  if (strongUp && bullishBar && close > prevClose && prevClose < finite(previous?.open)) return Object.freeze({ name: 'PULLBACK', direction: 'LONG' });
-  if (strongDown && bearishBar && close < prevClose && prevClose > finite(previous?.open)) return Object.freeze({ name: 'PULLBACK', direction: 'SHORT' });
-  // A close outside a previously observed boundary is a breakout; the range is
-  // intentionally taken before the newest candle to avoid self-confirmation.
-  if (close > resistance) return Object.freeze({ name: 'BREAKOUT', direction: 'LONG' });
-  if (close < support) return Object.freeze({ name: 'BREAKOUT', direction: 'SHORT' });
-  // Level bounces are explicit wick/touch + reversal-body observations within a
-  // trend; neutral conditions instead use the explicit RANGE_TRADING branch.
-  if (strongUp && low <= support * (1 + tolerance) && bullishBar && close > support) return Object.freeze({ name: 'LEVEL_BOUNCE', direction: 'LONG' });
-  if (strongDown && high >= resistance * (1 - tolerance) && bearishBar && close < resistance) return Object.freeze({ name: 'LEVEL_BOUNCE', direction: 'SHORT' });
-  if (strongUp && m.rangePosition >= 1 - edge && bullishBar && close > prevClose) return Object.freeze({ name: 'MOMENTUM_CONTINUATION', direction: 'LONG' });
-  if (strongDown && m.rangePosition <= edge && bearishBar && close < prevClose) return Object.freeze({ name: 'MOMENTUM_CONTINUATION', direction: 'SHORT' });
-  // Neutral/range cases are admitted only at a visible boundary reversal.
-  if (!strongUp && !strongDown && m.rangePosition <= edge && bullishBar && near(low, support)) return Object.freeze({ name: 'RANGE_TRADING', direction: 'LONG' });
-  if (!strongUp && !strongDown && m.rangePosition >= 1 - edge && bearishBar && near(high, resistance)) return Object.freeze({ name: 'RANGE_TRADING', direction: 'SHORT' });
+  const configured = Array.isArray(limits.entryTimeframes) ? limits.entryTimeframes : ENTRY_TIMEFRAMES;
+  // The committed historical fixture is M15-only. It can opt into an explicitly
+  // labelled offline diagnostic path, but production admission is restricted to
+  // M1/M3/M5 by the default branch and the Demo loop's fixed limits.
+  const entryTimeframes = limits.historicalEvaluation === true
+    ? ['1', '3', '5', '15', '60', '240'].filter((timeframe) => configured.includes(timeframe))
+    : ENTRY_TIMEFRAMES.filter((timeframe) => configured.includes(timeframe));
+  // Deterministic policy: inspect granular entry series in M1 → M3 → M5 order.
+  // M15/H1/H4 are intentionally never candidates and are supplied to the
+  // Trader only as context; no agreement across them is required.
+  for (const timeframe of entryTimeframes) {
+    const candles = series.get(timeframe) ?? [];
+    const m = gateMetrics(snapshot, timeframe);
+    if (candles.length < 30 || m.rangePosition === null || m.emaTrendPct === null || m.trend === null) continue;
+    if (candles.some((candle) => ['open', 'high', 'low', 'close', 'volume'].some((field) => finite(candle?.[field]) === null))) continue;
+    const edge = finite(limits.breakoutZonePct) ?? 0.10;
+    const trendFloor = finite(limits.minTrendPct) ?? 0.15;
+    const tolerance = finite(limits.levelTolerancePct) ?? 0.002;
+    const last = candles.at(-1); const previous = candles.at(-2);
+    const prior = candles.slice(-22, -2);
+    const resistance = Math.max(...prior.map((c) => finite(c.high) ?? -Infinity));
+    const support = Math.min(...prior.map((c) => finite(c.low) ?? Infinity));
+    const close = finite(last?.close); const open = finite(last?.open); const prevClose = finite(previous?.close);
+    const high = finite(last?.high); const low = finite(last?.low);
+    if ([resistance, support, close, open, prevClose, high, low].some((x) => x === null || !Number.isFinite(x)) || resistance <= support) continue;
+    const strongUp = m.trend === 'UP' && m.emaTrendPct >= trendFloor;
+    const strongDown = m.trend === 'DOWN' && m.emaTrendPct <= -trendFloor;
+    const near = (price, level) => Math.abs(price - level) / level <= tolerance;
+    const bullishBar = close > open; const bearishBar = close < open;
+    const found = (name, direction, trigger, invalidation) => Object.freeze({ name, direction, timeframe, evidence: Object.freeze({ trigger, support, resistance, invalidation }) });
+    if (strongUp && prevClose > resistance && low <= resistance * (1 + tolerance) && close >= resistance) return found('RETEST', 'LONG', 'retest_support', support);
+    if (strongDown && prevClose < support && high >= support * (1 - tolerance) && close <= support) return found('RETEST', 'SHORT', 'retest_resistance', resistance);
+    if (strongUp && bullishBar && close > prevClose && prevClose < finite(previous?.open)) return found('PULLBACK', 'LONG', 'recovery_after_pullback', support);
+    if (strongDown && bearishBar && close < prevClose && prevClose > finite(previous?.open)) return found('PULLBACK', 'SHORT', 'recovery_after_pullback', resistance);
+    if (close > resistance) return found('BREAKOUT', 'LONG', 'close_above_resistance', resistance);
+    if (close < support) return found('BREAKOUT', 'SHORT', 'close_below_support', support);
+    if (strongUp && low <= support * (1 + tolerance) && bullishBar && close > support) return found('LEVEL_BOUNCE', 'LONG', 'bullish_support_reaction', support);
+    if (strongDown && high >= resistance * (1 - tolerance) && bearishBar && close < resistance) return found('LEVEL_BOUNCE', 'SHORT', 'bearish_resistance_reaction', resistance);
+    if (strongUp && m.rangePosition >= 1 - edge && bullishBar && close > prevClose) return found('MOMENTUM_CONTINUATION', 'LONG', 'trend_side_continuation', support);
+    if (strongDown && m.rangePosition <= edge && bearishBar && close < prevClose) return found('MOMENTUM_CONTINUATION', 'SHORT', 'trend_side_continuation', resistance);
+    if (!strongUp && !strongDown && m.rangePosition <= edge && bullishBar && near(low, support)) return found('RANGE_TRADING', 'LONG', 'support_boundary_reaction', support);
+    if (!strongUp && !strongDown && m.rangePosition >= 1 - edge && bearishBar && near(high, resistance)) return found('RANGE_TRADING', 'SHORT', 'resistance_boundary_reaction', resistance);
+  }
   return null;
 }
 
@@ -234,7 +230,8 @@ export function detectPotentialSetup(snapshot, limits = {}) {
  *   "negligibly changed" — the definition the task requires to be explicit.
  */
 export function fingerprintSnapshot(snapshot, limits = {}) {
-  const m = gateMetrics(snapshot, limits.primaryTimeframe);
+  const setup = detectPotentialSetup(snapshot, limits);
+  const m = gateMetrics(snapshot, setup?.timeframe ?? null);
   const bucketed = Object.freeze({
     p: relBucket(m.price, 0.0005),
     s: bucket(m.spreadBps, 5),
@@ -260,7 +257,7 @@ export function positionDelta(position, snapshot) {
   const entry = finite(position?.entryPrice);
   const stop = finite(position?.stopLoss) ?? finite(snapshot?.stopLoss);
   const take = finite(position?.takeProfit) ?? finite(snapshot?.takeProfit);
-  const m = gateMetrics(snapshot);
+  const m = gateMetrics(snapshot, '15');
   const direction = position?.side === 'SHORT' ? -1 : 1;
   const riskDistance = entry !== null && stop !== null && stop !== entry ? Math.abs(entry - stop) : null;
   const atr = m.atrPct === null || price === null ? null : (price * m.atrPct) / 100;
@@ -385,7 +382,7 @@ export function createMarketGate({ store, limits = {}, now = () => Date.now() })
         skipped.push({ symbol, reason: AI_SKIP.UNCHANGED, detail: { fingerprint: current } });
         continue;
       }
-      candidates.push({ snapshot, fingerprint: current, direction: screen.direction });
+      candidates.push({ snapshot, fingerprint: current, direction: screen.direction, setup: screen.setup, timeframe: screen.timeframe, evidence: screen.evidence });
     }
     return { candidates, skipped };
   }

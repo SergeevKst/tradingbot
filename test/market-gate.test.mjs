@@ -24,7 +24,7 @@ function risingSnapshot(symbol = 'BTCUSDT', drift = 0.002) {
   return {
     symbol, timestamp: new Date(T0 + 120 * 900_000).toISOString(), lastPrice: price, markPrice: price,
     bid: price * 0.9998, ask: price * 1.0002, volume: 1e6, fundingRate: 0.0001, turnover24hUsd: 5e9,
-    candlesByTimeframe: { '15': candles }, candleTimeframe: '15', candles,
+    candlesByTimeframe: { '1': candles, '15': candles }, candleTimeframe: '1', candles,
   };
 }
 
@@ -38,7 +38,7 @@ function flatSnapshot(symbol = 'ETHUSDT') {
   return {
     symbol, timestamp: new Date(T0 + 120 * 900_000).toISOString(), lastPrice: candles.at(-1).close, markPrice: candles.at(-1).close,
     bid: candles.at(-1).close * 0.9999, ask: candles.at(-1).close * 1.0001, volume: 1e6, fundingRate: 0, turnover24hUsd: 2e9,
-    candlesByTimeframe: { '15': candles }, candleTimeframe: '15', candles,
+    candlesByTimeframe: { '1': candles, '15': candles }, candleTimeframe: '1', candles,
   };
 }
 
@@ -57,8 +57,8 @@ test('PRE-SCREEN: flat/no-setup, wide spread, stale funding and illiquidity all 
   assert.equal(prescreenSnapshot(hotFunding).candidate, false);
   const illiquid = { ...snapshot, turnover24hUsd: 1_000 };
   assert.equal(prescreenSnapshot(illiquid, { minTurnoverUsd: 50_000_000 }).candidate, false);
-  const reasons = prescreenSnapshot({ ...snapshot, candlesByTimeframe: { '15': snapshot.candlesByTimeframe['15'].slice(0, 5) }, candles: snapshot.candles.slice(0, 5) }).reasons;
-  assert.ok(reasons.includes('INSUFFICIENT_CANDLES'));
+  const reasons = prescreenSnapshot({ ...snapshot, candlesByTimeframe: { '1': snapshot.candlesByTimeframe['1'].slice(0, 5), '15': snapshot.candlesByTimeframe['15'] }, candles: snapshot.candles.slice(0, 5) }).reasons;
+  assert.ok(reasons.includes('INSUFFICIENT_ENTRY_CANDLES'));
 });
 
 test('PRE-SCREEN: a falling breakdown is a SHORT candidate', () => {
@@ -184,7 +184,7 @@ function snapshotWithCandles(candles) {
   return {
     symbol: 'SETUPUSDT', timestamp: new Date(last.startTime + 900_000).toISOString(),
     lastPrice: last.close, markPrice: last.close, bid: last.close * 0.9999, ask: last.close * 1.0001,
-    turnover24hUsd: 1e9, fundingRate: 0, candlesByTimeframe: { '15': candles }, candleTimeframe: '15', candles,
+    turnover24hUsd: 1e9, fundingRate: 0, candlesByTimeframe: { '1': candles, '15': candles }, candleTimeframe: '1', candles,
   };
 }
 
@@ -244,4 +244,27 @@ test('PRE-SCREEN: range boundary reactions are distinct; unavailable candle fiel
   assert.equal(detectPotentialSetup(unavailable), null);
   assert.equal(prescreenSnapshot(unavailable).candidate, false);
   assert.ok(prescreenSnapshot(unavailable).reasons.includes('NO_SETUP'));
+});
+
+test('ENTRY TIMEFRAME POLICY: M1 admits with M15 context, but M15 alone never triggers', () => {
+  const entry = risingSnapshot('ENTRYUSDT');
+  const m15Context = flatSnapshot('CONTEXTUSDT').candlesByTimeframe['15'];
+  const withContext = { ...entry, candlesByTimeframe: { '1': entry.candlesByTimeframe['1'], '15': m15Context } };
+  const admitted = prescreenSnapshot(withContext);
+  assert.equal(admitted.candidate, true);
+  assert.equal(admitted.timeframe, '1');
+  assert.equal(typeof admitted.evidence?.trigger, 'string');
+
+  const m15Only = { ...entry, candlesByTimeframe: { '15': entry.candlesByTimeframe['15'] } };
+  assert.equal(detectPotentialSetup(m15Only), null);
+  assert.equal(prescreenSnapshot(m15Only).candidate, false);
+});
+
+test('ENTRY TIMEFRAME POLICY: unavailable M1/M3/M5 fails closed despite usable M15 context', () => {
+  const snapshot = risingSnapshot('NOENTRYUSDT');
+  const unavailable = { ...snapshot, candlesByTimeframe: { '1': snapshot.candlesByTimeframe['1'].slice(0, 5), '3': [], '5': [], '15': snapshot.candlesByTimeframe['15'] } };
+  assert.equal(detectPotentialSetup(unavailable), null);
+  const screen = prescreenSnapshot(unavailable);
+  assert.equal(screen.candidate, false);
+  assert.ok(screen.reasons.includes('INSUFFICIENT_ENTRY_CANDLES'));
 });

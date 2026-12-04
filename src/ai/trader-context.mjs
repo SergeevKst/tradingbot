@@ -279,6 +279,26 @@ function buildSymbolBlock(entry, timeframes, step) {
   const block = { symbol, price, bid, ask, spread_bps: spreadBps,
     liquidity: { turnover_24h_usd: rounded(snapshot?.turnover24hUsd ?? snapshot?.turnover24h, 2), volume: rounded(snapshot?.volume, 6) } };
 
+  // The prefilter supplies only observable, bounded entry evidence.  It is
+  // carried into the assembled request so the Trader can verify the same setup
+  // that admitted this symbol rather than inferring an unavailable trigger.
+  const entrySetup = snapshot?.entrySetup;
+  if (entrySetup !== null && typeof entrySetup === 'object'
+    && typeof entrySetup.name === 'string' && typeof entrySetup.direction === 'string'
+    && typeof entrySetup.timeframe === 'string') {
+    const evidence = entrySetup.evidence;
+    block.entry_setup = {
+      name: entrySetup.name,
+      direction: entrySetup.direction,
+      timeframe: entrySetup.timeframe,
+      evidence: evidence !== null && typeof evidence === 'object' ? {
+        trigger: typeof evidence.trigger === 'string' ? evidence.trigger : null,
+        support: rounded(evidence.support, 10), resistance: rounded(evidence.resistance, 10),
+        invalidation: rounded(evidence.invalidation, 10),
+      } : null,
+    };
+  }
+
   if (step.extras) {
     block.funding_rate = rounded(snapshot?.fundingRate, 8);
     block.open_interest_usd = rounded(snapshot?.openInterestUsd, 2);

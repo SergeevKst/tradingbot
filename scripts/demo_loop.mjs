@@ -184,7 +184,7 @@ export async function runDemoLoop(dependencies = {}) {
     // scan behavior but never bypasses the budget gate.
     const gate = config.engine.preScreenEnabled === false ? null : (dependencies.gate ?? createMarketGate({
       store: createFingerprintStore(resolve(config.engine.fingerprintFile)),
-      limits: { entryMinSpacingMs: config.engine.entryMinSpacingMs },
+      limits: { entryMinSpacingMs: config.engine.entryMinSpacingMs, entryTimeframes: ['1', '3', '5'] },
     }));
     const engine = createTradingEngine({
       session,

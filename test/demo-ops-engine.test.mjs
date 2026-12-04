@@ -33,7 +33,7 @@ function snapshot(symbol = 'BTCUSDT', trend = 0.002) {
   return {
     symbol, timestamp: new Date(NOW + 120 * 900_000).toISOString(), lastPrice: last, markPrice: last,
     bid: last * 0.9998, ask: last * 1.0002, volume: 1e6, fundingRate: 0.0001, turnover24hUsd: 5e9,
-    candlesByTimeframe: { '15': rows }, candleTimeframe: '15', candles: rows,
+    candlesByTimeframe: { '1': rows, '15': rows }, candleTimeframe: '1', candles: rows,
     instrument: { tickSize: 0.1, qtyStep: 0.001, minOrderQty: 0.001, maxLeverage: 10, minNotionalUsd: 5 },
   };
 }
@@ -78,6 +78,8 @@ test('AC1 gate: repeated identical candidate snapshots skip with AI_SKIP_UNCHANG
   const { engine, events } = harness({ trader, gate });
   await engine.cycle();
   assert.equal(trader.calls.length, 1, 'a fresh changed state calls the Trader once');
+  assert.equal(trader.calls[0].context.symbols[0].entry_setup.timeframe, '1', 'assembled Trader request carries the M1 entry evidence');
+  assert.equal(typeof trader.calls[0].context.symbols[0].entry_setup.evidence.trigger, 'string');
   const result = await engine.cycle();
   assert.equal(trader.calls.length, 1, 'the identical fingerprint adds no further calls');
   assert.equal(result.entry.status, AI_SKIP.UNCHANGED);
