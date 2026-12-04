@@ -73,6 +73,38 @@ test('TRADER CONTEXT: the payload carries bounded, timestamped OHLCV evidence', 
   assert.ok(btc.liquidity.turnover_24h_usd > 0);
 });
 
+test('TRADER CONTEXT: the default 16 KiB cap retains each selected granular setup evidence', () => {
+  for (const timeframe of ['1', '3', '5']) {
+    const snapshots = topUniverse().map((snapshot, index) => {
+      if (index !== 0) return snapshot;
+      const candlesByTimeframe = {
+        ...snapshot.candlesByTimeframe,
+        // The fixture's normalized M5 series is sufficient deterministic OHLCV
+        // input for this context-contract test; its key models each supported
+        // granular setup selected by the gate.
+        [timeframe]: snapshot.candlesByTimeframe['5'],
+      };
+      return {
+        ...snapshot,
+        candlesByTimeframe,
+        entrySetup: {
+          name: 'BREAKOUT', direction: 'LONG', timeframe,
+          evidence: { trigger: 'close_above_resistance', support: 1, resistance: 2, invalidation: 0.5 },
+        },
+      };
+    });
+    const context = buildTraderContext({ snapshots, now: () => NOW });
+    const candidate = context.symbols.find((symbol) => symbol.symbol === 'BTCUSDT');
+    assert.ok(payloadBytes(context) <= DEFAULT_TRADER_CONTEXT_BYTES, `${timeframe}: cap is respected`);
+    assert.equal(candidate.entry_setup.timeframe, timeframe, `${timeframe}: selected setup remains labelled`);
+    assert.equal(candidate.timeframes[timeframe].ohlcv.length, 8, `${timeframe}: eight confirming candles survive`);
+    assert.equal(
+      Object.keys(candidate.timeframes).includes(timeframe), true,
+      `${timeframe}: candidate is never silently degraded to slower-only context`,
+    );
+  }
+});
+
 test('TRADER CONTEXT: HH/HL and LH/LL require ordered extrema, not EMA direction', () => {
   const at = (index, high, low) => ({ startTime: index, open: (high + low) / 2, high, low, close: (high + low) / 2, volume: 1 });
   const higher = [at(0, 10, 5), at(1, 12, 6), at(2, 11, 5.5), at(3, 14, 8), at(4, 13, 7.5), at(5, 16, 10), at(6, 15, 9.5)];
@@ -262,6 +294,11 @@ test('TRADER CONTEXT: malformed input is refused', () => {
   assert.throws(() => buildTraderContext({ snapshots: topUniverse(), maxBytes: 10 }), /maxBytes must be an integer/);
   assert.throws(() => buildTraderContext({ snapshots: topUniverse(), maxSymbols: 0 }), /maxSymbols must be a positive integer/);
   assert.throws(() => buildTraderContext({ snapshots: topUniverse(), timeframes: ['7'] }), /timeframes must be a subset/);
+  const candidateWithoutM1 = { ...topUniverse()[0], entrySetup: { name: 'BREAKOUT', direction: 'LONG', timeframe: '1' } };
+  assert.throws(
+    () => buildTraderContext({ snapshots: [candidateWithoutM1], now: () => NOW }),
+    /candidate entry evidence is unavailable/,
+  );
 });
 
 test('TRADER CONTEXT: candleSeriesByTimeframe reads both supported shapes', () => {

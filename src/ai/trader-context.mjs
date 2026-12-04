@@ -20,8 +20,9 @@
  *     decision can be bound to exactly the context it answered and a mismatched
  *     or stale binding is detectable;
  *   - BOUNDED, AND NEVER SILENTLY SO: the context is reduced in a fixed,
- *     deterministic ladder (extra fields → extra timeframes → instrument limits
- *     → symbol count) until it fits the byte cap. Every reduction is recorded in
+ *     deterministic ladder (extra fields → non-entry timeframes → instrument
+ *     limits → symbol count) until it fits the byte cap. A candidate's selected
+ *     M1/M3/M5 evidence is never dropped. Every reduction is recorded in
  *     the payload (`truncated`, `omitted_symbols`, `omitted_timeframes`), and if
  *     even the minimal context cannot fit, the builder THROWS rather than
  *     returning something over budget;
@@ -265,9 +266,23 @@ function costModelContext(model) {
 }
 
 /**
+ * A gated entry request must retain the same granular series that produced its
+ * setup. The gate supports only M1/M3/M5; accepting a different or unavailable
+ * series here would let a caller label an unverified setup as a candidate.
+ *
+ * @param {Record<string, unknown>} snapshot
+ * @returns {string | null}
+ */
+function protectedEntryTimeframe(snapshot) {
+  const entrySetup = snapshot?.entrySetup;
+  if (entrySetup === null || typeof entrySetup !== 'object' || typeof entrySetup.timeframe !== 'string') return null;
+  return entrySetup.timeframe;
+}
+
+/**
  * Build one symbol block for one ladder step.
  *
- * @param {{ symbol: string, snapshot: Record<string, unknown> }} entry
+ * @param {{ symbol: string, snapshot: Record<string, unknown>, protectedTimeframe: string | null }} entry
  * @param {readonly object[]} timeframes ordered timeframe list to attempt
  * @param {typeof REDUCTION_LADDER[number]} step
  * @returns {{ block: Record<string, unknown>, usedTimeframes: string[] }}
@@ -285,6 +300,12 @@ function buildSymbolBlock(entry, timeframes, step) {
   else {
     const preferred = available.includes('60') ? '60' : available.includes('15') ? '15' : available[0];
     selected = preferred === undefined ? [] : [preferred];
+  }
+  // A candidate's granular trigger evidence is non-droppable. Reduction may
+  // remove other symbols or slower context, but must never turn an M1/M3/M5
+  // request into H1/H4-only context.
+  if (entry.protectedTimeframe !== null && !selected.includes(entry.protectedTimeframe)) {
+    selected = [...selected, entry.protectedTimeframe];
   }
   // `timeframes` is the caller's requested order; intersect without re-sorting.
   const ordered = timeframes.filter((timeframe) => selected.includes(timeframe));
@@ -416,7 +437,7 @@ export function buildTraderContext(input) {
   }
   const clock = typeof input.now === 'function' ? input.now : () => Date.now();
 
-  /** @type {{ symbol: string, snapshot: Record<string, unknown> }[]} */
+  /** @type {{ symbol: string, snapshot: Record<string, unknown>, protectedTimeframe: string | null }[]} */
   const entries = [];
   const seen = new Set();
   for (const snapshot of snapshots) {
@@ -430,7 +451,20 @@ export function buildTraderContext(input) {
     }
     if (seen.has(symbol)) continue;
     seen.add(symbol);
-    entries.push({ symbol, snapshot: raw });
+    const entryTimeframe = protectedEntryTimeframe(raw);
+    if (entryTimeframe !== null) {
+      if (!['1', '3', '5'].includes(entryTimeframe)) {
+        throw new ConfigError('buildTraderContext entry setup timeframe must be M1, M3, or M5', {
+          field: 'entrySetup.timeframe', value: entryTimeframe,
+        });
+      }
+      if (!requestedTimeframes.includes(entryTimeframe) || !candleSeriesByTimeframe(raw).has(entryTimeframe)) {
+        throw new ConfigError('buildTraderContext candidate entry evidence is unavailable', {
+          field: 'entrySetup.timeframe', value: entryTimeframe,
+        });
+      }
+    }
+    entries.push({ symbol, snapshot: raw, protectedTimeframe: entryTimeframe });
   }
 
   const ranked = rankSymbols(entries);
@@ -451,10 +485,10 @@ export function buildTraderContext(input) {
 
   // Build every ladder step once, at full symbol count. The measurement loop
   // below walks symbol count OUTSIDE and ladder steps INSIDE, so tightening the
-  // cap sheds per-symbol detail (extra fields → extra timeframes → instrument
-  // limits) before it sheds a whole instrument. TOP-N coverage is the point of
-  // the ranked universe: an instrument missing from the context cannot be
-  // decided on at all, while a slightly coarser summary of one can.
+  // cap sheds per-symbol detail (extra fields → non-entry timeframes →
+  // instrument limits) before it sheds a whole instrument. Candidate entry
+  // evidence is protected at every step; if it cannot fit, the builder fails
+  // closed rather than sending the Trader a different, unverified context.
   const ladderBlocks = REDUCTION_LADDER.map((step) => {
     /** @type {string[]} */
     const omittedTimeframes = [];
