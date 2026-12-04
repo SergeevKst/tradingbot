@@ -18,6 +18,7 @@ import { createOpsControl } from '../src/ops/control.mjs';
 import { createCodexCliTransport } from '../src/providers/codex/codex-cli-transport.mjs';
 import { loadTraderProviderConfig } from '../src/config/codex.mjs';
 import { createTraderDecisionServiceFromConfig } from '../src/ai/trader-decision-service.mjs';
+import { loadTraderSkills } from '../src/ai/trader-skills.mjs';
 import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
 import { createKillSwitch } from '../src/risk/kill-switch.mjs';
 import { createLogger } from '../src/util/logger.mjs';
@@ -26,10 +27,11 @@ import { NetworkError } from '../src/errors/taxonomy.mjs';
 export const DEMO_MARKET_STEP_TIMEOUT_MS = 75_000;
 
 /** Resolve the only permitted controlled source without changing the default Codex path. */
-export async function createDemoTrader({ config, providerConfig, transport, journal, logger, readArtifact = readFile, createCodexTrader = createTraderDecisionServiceFromConfig }) {
+export async function createDemoTrader({ config, providerConfig, transport, journal, logger, readArtifact = readFile, createCodexTrader = createTraderDecisionServiceFromConfig, loadSkills = loadTraderSkills }) {
   const controlledFile = config.engine.demoControlledVerdictFile;
   if (controlledFile === '') {
-    return { trader: createCodexTrader({ config: providerConfig, transport, journal, logger, callPurpose: config.engine.callPurpose }), name: `codex:${providerConfig.model}` };
+    const skills = await loadSkills();
+    return { trader: createCodexTrader({ config: providerConfig, transport, journal, logger, skills, callPurpose: config.engine.callPurpose }), name: `codex:${providerConfig.model}` };
   }
   if (config.tradingMode !== 'DEMO') throw new Error('DEMO_CONTROLLED_VERDICT_FILE is DEMO-only; refusing non-DEMO execution.');
   const artifact = JSON.parse(await readArtifact(controlledFile, 'utf8'));

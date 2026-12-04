@@ -94,6 +94,9 @@ export const DEFAULT_MAX_CONTEXT_BYTES = 16 * 1024;
 /** Default Trader-layer call budget, matching `TRADER_PROVIDER_DEFAULTS`. */
 export const DEFAULT_MAX_CALLS_PER_HOUR = 6;
 
+/** Conservative output reservation used for cost-cap admission. */
+export const DEFAULT_ADMISSION_ESTIMATED_OUTPUT_TOKENS = 1024;
+
 /** Width of one call-budget window: a rolling hour. */
 export const CALL_BUDGET_WINDOW_MS = 60 * 60 * 1000;
 
@@ -277,6 +280,10 @@ export function createTraderDecisionService(options) {
   // AC7: the deployment purpose lane this service stamps on every telemetry
   // record. Default 'ops'; verification harnesses construct with 'test'.
   const callPurpose = options.callPurpose === 'test' ? 'test' : 'ops';
+  const admissionEstimatedOutputTokens = options.admissionEstimatedOutputTokens ?? DEFAULT_ADMISSION_ESTIMATED_OUTPUT_TOKENS;
+  if (!Number.isSafeInteger(admissionEstimatedOutputTokens) || admissionEstimatedOutputTokens < 0) {
+    throw new ConfigError('admissionEstimatedOutputTokens must be a non-negative integer', { field: 'admissionEstimatedOutputTokens' });
+  }
 
   /** In-memory sequence, only used to make decision ids unique within a run. */
   let sequence = 0;
@@ -315,6 +322,15 @@ export function createTraderDecisionService(options) {
     if (remainingCalls() <= 0) return false;
     callTimestamps.push(Number(clock()));
     return true;
+  }
+
+  /** Estimate the exact assembled request plus a bounded output reservation. */
+  function estimateCost(request) {
+    if (request === null || typeof request !== 'object' || request.context === null || typeof request.context !== 'object') {
+      throw new ConfigError('estimateCost() requires a request object carrying a context', { field: 'context' });
+    }
+    const prompt = buildTraderPrompt({ context: request.context, position: request.position ?? null, skills, now: Number(clock()) });
+    return estimateTokens(`${prompt.system}\n\n${prompt.user}`) + admissionEstimatedOutputTokens;
   }
 
   /**
@@ -664,6 +680,7 @@ export function createTraderDecisionService(options) {
 
   return Object.freeze({
     decide,
+    estimateCost,
     enabled: () => enabled,
     modelId: model,
     providerId,

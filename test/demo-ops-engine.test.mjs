@@ -162,6 +162,20 @@ test('AC4 pause: operator pause stops AI calls but keeps onMarketUpdate/plan pro
   assert.notEqual(resumed.status, 'PAUSED', 'resume (file removed) restores the normal cycle without a restart');
 });
 
+test('AC4 regression: pause blocks PARTIAL_CLOSE service AI while deterministic reduction continues', async () => {
+  const position = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 };
+  const partialPlan = { ...plan, partial_close: { enabled: true, trigger_r: 1, size_pct: 0.5 } };
+  const seed = [{ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, symbol: 'BTCUSDT', metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: { decision_id: 'partial', opened_at: NOW - 60_000, initial_stop_loss: 99, plan: partialPlan, invalidation_conditions: [], reevaluation_triggers: [], fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false } } }];
+  const trader = countingTrader();
+  const { engine, session } = harness({ events: seed, trader, paused: async () => true, position, snapshots: [snapshot('BTCUSDT', 0.002)] });
+  await engine.recover();
+  let reductions = 0;
+  session.reducePosition = async () => { reductions += 1; return { ok: true }; };
+  await engine.cycle();
+  assert.equal(reductions, 1, 'deterministic partial reduction remains active');
+  assert.equal(trader.calls.length, 0, 'OPS_PAUSE blocks the PARTIAL_CLOSE service request');
+});
+
 test('GLOBAL caps stay hard across lanes: 100/100 spent refuses test AND ops on the daily cap', async () => {
   const { budgetRefusal, replayEngineBudget } = await import('../src/ai/engine-budget.mjs');
   const filled = replayEngineBudget([

@@ -103,7 +103,7 @@ export function createTradingEngine(options) {
   }
   const plans = new Map();
   const entryKeys = new Set();
-  let budget = { hourlyCalls: 0, dailyCalls: 0, dailyCost: 0 };
+  let budget = { hourlyCalls: 0, dailyCalls: 0, dailyCost: 0, estimatedDailyCost: 0, actualDailyCost: 0 };
   let recovering = false;
   let running = false;
 
@@ -211,7 +211,19 @@ export function createTradingEngine(options) {
       // an entry scan is an entry call. Both are accounted inside the single
       // global daily cap, and entry calls respect the share/spacing gates.
       const callKind = position !== null ? 'service' : 'entry';
-      const refusal = budgetRefusal(budget, options.budget, { purpose: callPurpose, kind: callKind, nowMs: now() });
+      context = buildTraderContext({ snapshots, maxSymbols: options.contextMaxSymbols ?? 10, now });
+      // Reserve the *next* request's assembled prompt estimate before the
+      // provider can be reached.  A cap is an admission envelope, not merely a
+      // post-hoc alarm: admitting a request that crosses it is an overshoot.
+      const nextEstimatedCost = typeof options.trader?.estimateCost === 'function'
+        ? options.trader.estimateCost({ context, position })
+        : 0;
+      const refusal = budgetRefusal(budget, options.budget, {
+        purpose: callPurpose,
+        kind: callKind,
+        nowMs: now(),
+        nextEstimatedCost,
+      });
       // Controlled evidence is an explicitly DEMO-only trader source. It never
       // invokes a provider and writes zero-spend telemetry, so model-call/cost
       // caps must not suppress the separately authorised mechanical proof.
@@ -220,7 +232,6 @@ export function createTradingEngine(options) {
         await record(JOURNAL_EVENT.AI_DECISION_CALL, null, refusal, { cost: { estimated: true, spent: false, input: 0, output: 0, unit: 'tokens' }, status: refusal, purpose: callPurpose, call_kind: callKind });
         return { status: 'BUDGET_REFUSED', reason: refusal };
       }
-      context = buildTraderContext({ snapshots, maxSymbols: options.contextMaxSymbols ?? 10, now });
       const outcome = await options.trader.decide({ context, position });
       // Past this line the Trader was actually called: the market state behind
       // the call was presented, so callers may commit analysis fingerprints.
@@ -233,12 +244,17 @@ export function createTradingEngine(options) {
       // A real service journals telemetry itself; re-read on the next recovery.
       // In-memory accounting is advanced only for a successful provider attempt.
       if (outcome?.telemetry?.cost?.spent === true) {
-        const spentCost = budget.dailyCost + Number(outcome.telemetry.cost.input ?? 0) + Number(outcome.telemetry.cost.output ?? 0);
+        const cost = outcome.telemetry.cost;
+        const estimatedCost = Number(cost.estimate_input ?? cost.input ?? 0) + Number(cost.estimate_output ?? cost.output ?? 0);
+        const actualCost = Number(cost.actual_input ?? cost.input ?? 0) + Number(cost.actual_output ?? cost.output ?? 0);
+        const spentCost = budget.dailyCost + estimatedCost;
         budget = {
           ...budget,
           hourlyCalls: budget.hourlyCalls + 1,
           dailyCalls: budget.dailyCalls + 1,
           dailyCost: spentCost,
+          estimatedDailyCost: (budget.estimatedDailyCost ?? budget.dailyCost) + estimatedCost,
+          actualDailyCost: (budget.actualDailyCost ?? budget.dailyCost) + actualCost,
           // Purpose lanes stay consistent even when no journal re-read follows.
           opsCalls: callPurpose === 'ops' ? (budget.opsCalls ?? 0) + 1 : budget.opsCalls,
           testCalls: callPurpose === 'test' ? (budget.testCalls ?? 0) + 1 : budget.testCalls,
@@ -366,7 +382,10 @@ export function createTradingEngine(options) {
         try {
           const positionEvents = await executePlan(position, snapshot);
           events.push(...positionEvents);
-          if (positionEvents.some((event) => event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE)) {
+          // OPS_PAUSE prohibits *every* provider path, including the formerly
+          // overlooked PARTIAL_CLOSE service callback.  Mechanical reduction
+          // above deliberately remains active while paused.
+          if (!paused && positionEvents.some((event) => event.type === TRADE_PLAN_EVENT.PARTIAL_CLOSE)) {
             const currentPosition = await session.getPosition?.(position.symbol);
             if (currentPosition) await askTrader([snapshot], currentPosition, true);
           }

@@ -17,7 +17,7 @@ test('ENGINE BUDGET: journal replay carries spent calls across restart and exclu
     call(NOW - 2 * 3_600_000, { spent: true, input: 2, output: 3 }),
   ], NOW);
   // Unlabeled legacy records fold into the OPS lane (fail-closed default).
-  assert.deepEqual(budget, { hourlyCalls: 1, dailyCalls: 2, dailyCost: 25, opsCalls: 2, testCalls: 0, entryCalls: 2, lastEntryCallAt: NOW - 1_000 });
+  assert.deepEqual(budget, { hourlyCalls: 1, dailyCalls: 2, dailyCost: 25, estimatedDailyCost: 25, actualDailyCost: 25, opsCalls: 2, testCalls: 0, entryCalls: 2, lastEntryCallAt: NOW - 1_000 });
   assert.equal(budgetRefusal(budget, { maxCallsPerHour: 1 }), 'HOURLY_CALL_CAP');
   assert.equal(budgetRefusal(budget, { maxCallsPerHour: 2, maxCallsPerDay: 2 }), 'DAILY_CALL_CAP');
   assert.equal(budgetRefusal(budget, { maxCallsPerHour: 2, maxCallsPerDay: 3, maxCostPerDay: 25 }), 'DAILY_COST_CAP');
@@ -37,6 +37,16 @@ test('BUDGET v1.3: provider actual telemetry is audited but cannot shrink the ap
   ], NOW);
   assert.equal(budget.dailyCost, 1_480, 'admission uses the documented estimated-token envelope');
   assert.equal(budgetRefusal(budget, { maxCostPerDay: 1_480 }), 'DAILY_COST_CAP');
+});
+
+test('BUDGET v1.4: admission refuses the next assembled estimate before it would cross the cap', () => {
+  const budget = replayEngineBudget([
+    call(NOW - 1_000, { spent: true, estimate_input: 900, estimate_output: 0, actual_input: 9_000, actual_output: 10 }),
+  ], NOW);
+  assert.equal(budget.estimatedDailyCost, 900);
+  assert.equal(budget.actualDailyCost, 9_010);
+  assert.equal(budgetRefusal(budget, { maxCostPerDay: 1_000 }, { nextEstimatedCost: 101 }), 'DAILY_COST_CAP');
+  assert.equal(budgetRefusal(budget, { maxCostPerDay: 1_000 }, { nextEstimatedCost: 100 }), null);
 });
 
 test('AC7: unlabeled spent calls count as ops; a test record needs an explicit purpose', () => {
@@ -131,5 +141,5 @@ test('BUDGET v1.2: replay counts entry kind and last entry time', () => {
 
 test('ENGINE BUDGET: duplicate decision ids are counted once per lane', () => {
   const event = call(NOW - 1_000, { spent: true, input: 5, output: 5 }, { purpose: 'test', decision_id: 'dup-1' });
-  assert.deepEqual(replayEngineBudget([event, structuredClone(event)], NOW), { hourlyCalls: 1, dailyCalls: 1, dailyCost: 10, opsCalls: 0, testCalls: 1, entryCalls: 0, lastEntryCallAt: null });
+  assert.deepEqual(replayEngineBudget([event, structuredClone(event)], NOW), { hourlyCalls: 1, dailyCalls: 1, dailyCost: 10, estimatedDailyCost: 10, actualDailyCost: 10, opsCalls: 0, testCalls: 1, entryCalls: 0, lastEntryCallAt: null });
 });
