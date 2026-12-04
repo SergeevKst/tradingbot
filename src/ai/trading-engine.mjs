@@ -134,7 +134,7 @@ export function createTradingEngine(options) {
     }
   }
 
-  async function executePlan(position, snapshot) {
+  async function executePlan(position, snapshot, allowTrader = true) {
     const planState = plans.get(position.symbol);
     if (!planState) return [];
     const state = positionState(position, snapshot, planState);
@@ -185,7 +185,10 @@ export function createTradingEngine(options) {
           serviceTrigger = evaluation.trigger;
           if (!serviceTrigger) await record(JOURNAL_EVENT.AI_DECISION_REJECTED, position.symbol, AI_SKIP.UNCHANGED, { kind: 'gate_skip', fingerprint: evaluation.fingerprint });
         }
-        if (serviceTrigger) await askTrader([snapshot], position, true);
+        // A plan event remains observable while paused, but no event may reach
+        // the provider. The caller supplies this cycle's pause decision so the
+        // normal and scan-failure protection paths have identical semantics.
+        if (serviceTrigger && allowTrader) await askTrader([snapshot], position, true);
         continue;
       }
       // Completion is journaled and made durable only after the session confirms
@@ -380,7 +383,7 @@ export function createTradingEngine(options) {
         const snapshot = positionSnapshots.get(position.symbol);
         if (!snapshot) continue;
         try {
-          const positionEvents = await executePlan(position, snapshot);
+          const positionEvents = await executePlan(position, snapshot, !paused);
           events.push(...positionEvents);
           // OPS_PAUSE prohibits *every* provider path, including the formerly
           // overlooked PARTIAL_CLOSE service callback.  Mechanical reduction

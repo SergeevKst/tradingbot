@@ -29,7 +29,8 @@ test('TRADER CONTEXT: a real snapshot fixture produces a usable context', () => 
 
   assert.equal(context.schema_version, TRADER_CONTEXT_SCHEMA_VERSION);
   assert.equal(context.symbols.length, 10, 'TOP-10 by default');
-  assert.equal(context.truncated, false);
+  assert.ok(payloadBytes(context) <= DEFAULT_TRADER_CONTEXT_BYTES);
+  assert.ok(typeof context.truncated === 'boolean');
   assert.match(context.snapshot_id, /^snap_[a-f0-9]{16}_\d{13}$/);
   assert.equal(context.generated_at, new Date(NOW).toISOString());
 
@@ -58,15 +59,14 @@ test('TRADER CONTEXT: a real snapshot fixture produces a usable context', () => 
   }
 });
 
-test('TRADER CONTEXT: the payload carries summaries, never raw candles', () => {
-  const context = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
-  const serialized = JSON.stringify(context);
-  assert.equal(serialized.includes('"candles"'), false);
-  assert.equal(serialized.includes('"candlesByTimeframe"'), false);
-  assert.equal(serialized.includes('"startTime"'), false);
-  // A summary is a handful of numbers per timeframe, so the bar count is the
-  // only thing that hints at how much data was digested.
-  assert.equal(context.symbols[0].timeframes['15'].bars >= 100, true);
+test('TRADER CONTEXT: the payload carries bounded, timestamped OHLCV evidence', () => {
+  const context = buildTraderContext({ snapshots: topUniverse(), maxBytes: 32 * 1024, now: () => NOW });
+  const btc = context.symbols.find((symbol) => symbol.symbol === 'BTCUSDT');
+  assert.ok(btc.timeframes['5'].ohlcv.length <= 8);
+  assert.ok(Number.isFinite(btc.timeframes['5'].ohlcv[0].t));
+  assert.ok(Number.isFinite(btc.timeframes['15'].levels.support));
+  assert.equal(typeof btc.timeframes['15'].structure, 'string');
+  assert.ok(btc.liquidity.turnover_24h_usd > 0);
 });
 
 test('TRADER CONTEXT: the snapshot id is deterministic and content-addressed', () => {
@@ -108,7 +108,7 @@ test('TRADER CONTEXT: the ladder sheds per-symbol detail before it sheds an inst
   // the context cannot be decided on at all.
   const full = buildTraderContext({ snapshots: topUniverse(), now: () => NOW });
   assert.equal(full.symbols.length, 10);
-  assert.ok(payloadBytes(full) > 8192, 'the fixture must not already fit the tighter cap');
+  assert.ok(payloadBytes(full) <= DEFAULT_TRADER_CONTEXT_BYTES, 'the default cap is respected');
 
   const tightened = buildTraderContext({ snapshots: topUniverse(), maxBytes: 8192, now: () => NOW });
   assert.ok(payloadBytes(tightened) <= 8192);

@@ -38,7 +38,7 @@ function snapshot(symbol = 'BTCUSDT', trend = 0.002) {
   };
 }
 
-function harness({ events = [], trader, gate, budget, paused = null, position = null, snapshots = [snapshot()] } = {}) {
+function harness({ events = [], trader, gate, budget, paused = null, position = null, snapshots = [snapshot()], scanFails = false } = {}) {
   const session = {
     mode: 'PAPER',
     journal: { record: async (event) => events.push(event), read: async () => ({ events, skippedTail: false }) },
@@ -52,7 +52,7 @@ function harness({ events = [], trader, gate, budget, paused = null, position = 
   };
   const engine = createTradingEngine({
     session,
-    marketData: { getSnapshots: async () => snapshots, getSnapshot: async () => snapshots[0] },
+    marketData: { getSnapshots: async () => { if (scanFails) throw new Error('scan unavailable'); return snapshots; }, getSnapshot: async () => snapshots[0] },
     trader,
     gate,
     budget,
@@ -175,6 +175,23 @@ test('AC4 regression: pause blocks PARTIAL_CLOSE service AI while deterministic 
   assert.equal(reductions, 1, 'deterministic partial reduction remains active');
   assert.equal(trader.calls.length, 0, 'OPS_PAUSE blocks the PARTIAL_CLOSE service request');
 });
+
+for (const scanFails of [false, true]) {
+  test(`AC4 regression: pause blocks REEVALUATE service AI${scanFails ? ' during scan failure' : ''}`, async () => {
+    const position = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 };
+    const seed = [{ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, symbol: 'BTCUSDT', metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: {
+      decision_id: 'reevaluate', opened_at: NOW - 60_000, initial_stop_loss: 99, plan,
+      invalidation_conditions: [], reevaluation_triggers: [{ kind: 'PRICE_MOVE_R', direction: 'FAVOURABLE', r_multiple: 0.5 }],
+      fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false,
+    } } }];
+    const trader = countingTrader();
+    const { engine } = harness({ events: seed, trader, paused: async () => true, position, snapshots: [snapshot('BTCUSDT', 0.002)], scanFails });
+    await engine.recover();
+    const result = await engine.cycle();
+    assert.equal(trader.calls.length, 0, 'OPS_PAUSE blocks the REEVALUATE provider request');
+    if (scanFails) assert.equal(result.protectionOnly, true, 'deterministic protection persists on scan failure');
+  });
+}
 
 test('GLOBAL caps stay hard across lanes: 100/100 spent refuses test AND ops on the daily cap', async () => {
   const { budgetRefusal, replayEngineBudget } = await import('../src/ai/engine-budget.mjs');

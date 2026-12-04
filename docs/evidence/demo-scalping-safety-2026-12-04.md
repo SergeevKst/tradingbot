@@ -28,21 +28,34 @@ No genuine provider call was made for this report.
 
 ## Strategy and data contract
 
-The Trader prompt now defines selective M1/M3/M5 entry setups: continuation,
-pullback, breakout, breakout-retest, level-bounce and range. M15/H1/H4 are context,
-not an all-timeframe agreement requirement. Each entry must name observable
-trigger/level, invalidation, and a target exceeding stated costs. Missing candles,
-levels, volume, liquidity, spread or fee/slippage assumptions must be marked
-unavailable and result in NO_TRADE when post-cost geometry cannot be defended.
-The existing context continues to include only observed summary fields; raw candles
-and future data are not fabricated.
+The request context now has a compact decision-time data contract: two timestamped
+OHLCV candles for each available entry timeframe (M1/M3/M5), observable rolling
+support/resistance and structure labels when the retained context level permits,
+plus volatility summaries, spread, turnover/volume liquidity and explicit nulls.
+M15/H1/H4 remain context summaries. The gate only admits observable potential
+continuation/breakout or pullback/level-bounce/retest states; neutral range data
+without a boundary reaction fails closed instead of inventing a side. Every setup
+still requires the Trader to state trigger, invalidation and post-cost outcome;
+it is never a forced entry.
 
-The 31 overnight NO_TRADE decisions remain diagnostic evidence, not a profitability
-claim. The audit's historical Bybit 1m retrieval used decision-time prompts only
-and segregated post-decision 5/15/30m bars. It documents no tick/L2/fill data and
-therefore no valid net-PnL calculation. No additional independent replay is claimed
-in this change because no reproducible held-out source with fee/spread/slippage was
-present in the checked-out repository.
+## Historical diagnostic evaluation and limitations
+
+The independent, read-only audit is the reproducible chronological evaluation in
+this checkout. It used Bybit public linear 1-minute klines after each of all 31
+accepted overnight decisions, with decision-time prompts segregated from 5/15/30m
+outcome bars (`.runtime/audit-overnight-demo-2026-12-03_04.md`, sources and
+method at lines 9-15, rows 17-55). This is chronological: no future candle was
+available to the decision reconstruction. Provenance is the durable Demo journal
+and public Bybit REST; the audit found non-empty data for 31/31 requests.
+
+The evaluation is diagnostic only: all 31 decisions were NO_TRADE and contain no
+direction, entry, stop, target or notional. Fees are known only as configured
+0.1% entry and exit; decision-time spread is recorded but future spread, fill
+path, tick/L2 and slippage are unavailable. Consequently the result is 31/31
+NO_TRADE records with descriptive 5/15/30m movement, no executable net-PnL and
+no profitability claim. A distinct held-out trade replay cannot be manufactured
+from those records; it remains an explicit unverified item pending archived
+historical candles and a fixed fill model.
 
 ## Safety/accounting fixes
 

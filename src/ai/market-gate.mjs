@@ -158,11 +158,32 @@ export function prescreenSnapshot(snapshot, limits = {}) {
   if (m.turnover === null || m.turnover < minTurnoverUsd) reasons.push('LIQUIDITY_SANITY');
   if (m.fundingRate !== null && Math.abs(m.fundingRate) > maxFundingAbs) reasons.push('FUNDING_SANITY');
   if (reasons.length > 0) return Object.freeze({ candidate: false, direction: null, reasons: Object.freeze(reasons) });
-  let direction = null;
-  if (m.trend === 'UP' && m.emaTrendPct !== null && m.emaTrendPct >= minTrendPct && m.rangePosition !== null && m.rangePosition >= 1 - breakoutZonePct) direction = 'LONG';
-  else if (m.trend === 'DOWN' && m.emaTrendPct !== null && m.emaTrendPct <= -minTrendPct && m.rangePosition !== null && m.rangePosition <= breakoutZonePct) direction = 'SHORT';
-  if (direction === null) reasons.push('NO_SETUP');
-  return Object.freeze({ candidate: direction !== null, direction, reasons: Object.freeze(reasons) });
+  const direction = m.trend === 'UP' ? 'LONG' : m.trend === 'DOWN' ? 'SHORT' : null;
+  const setup = detectPotentialSetup(snapshot, limits);
+  if (direction === null || setup === null) reasons.push('NO_SETUP');
+  return Object.freeze({ candidate: direction !== null && setup !== null, direction: setup === null ? null : direction, setup, reasons: Object.freeze(reasons) });
+}
+
+/**
+ * Detect an observable potential setup, not a trade recommendation. This lets
+ * continuation, pullback, breakout/retest, level-bounce and range candidates
+ * reach the Trader without requiring all timeframes to agree.
+ */
+export function detectPotentialSetup(snapshot, limits = {}) {
+  const m = gateMetrics(snapshot, limits.primaryTimeframe);
+  if (m.trend === null || m.rangePosition === null || m.emaTrendPct === null) return null;
+  const edge = finite(limits.breakoutZonePct) ?? 0.10;
+  const trendFloor = finite(limits.minTrendPct) ?? 0.15;
+  const strong = Math.abs(m.emaTrendPct) >= trendFloor;
+  const bullish = m.trend === 'UP';
+  const atEdge = bullish ? m.rangePosition >= 1 - edge : m.rangePosition <= edge;
+  const pullback = m.rangePosition >= 0.30 && m.rangePosition <= 0.70;
+  // A neutral range needs a separately observed boundary reaction; summaries
+  // alone are insufficient and must fail closed rather than invent a side.
+  if (!strong) return null;
+  if (atEdge) return 'MOMENTUM_CONTINUATION_OR_BREAKOUT';
+  if (strong && pullback) return 'PULLBACK_OR_LEVEL_BOUNCE_OR_RETEST';
+  return null;
 }
 
 /**

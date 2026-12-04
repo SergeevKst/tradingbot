@@ -37,7 +37,7 @@ import { canonicalizeJson, sha256Hex } from '../config/jcs.mjs';
 import { summarizeCandles } from './indicators.mjs';
 
 /** Version of the context payload shape. */
-export const TRADER_CONTEXT_SCHEMA_VERSION = '1';
+export const TRADER_CONTEXT_SCHEMA_VERSION = '2';
 
 /** Default hard cap on the serialized context, in bytes (16 KB). */
 export const DEFAULT_TRADER_CONTEXT_BYTES = 16 * 1024;
@@ -188,6 +188,31 @@ function instrumentLimits(snapshot) {
   return Object.freeze(minNotional === null ? limits : { ...limits, min_notional_usd: minNotional });
 }
 
+/** Bounded decision-time OHLCV evidence; null records unavailable observations. */
+function compactCandles(candles, limit = 8) {
+  if (!Array.isArray(candles) || candles.length === 0) return null;
+  return candles.slice(-limit).map((candle) => Object.freeze({
+    t: finiteOrNull(candle.startTime), o: rounded(candle.open, 10), h: rounded(candle.high, 10),
+    l: rounded(candle.low, 10), c: rounded(candle.close, 10), v: rounded(candle.volume, 6),
+  }));
+}
+
+function observableLevels(candles) {
+  if (!Array.isArray(candles) || candles.length < 3) return null;
+  const tail = candles.slice(-20);
+  const highs = tail.map((c) => finiteOrNull(c.high)).filter((n) => n !== null);
+  const lows = tail.map((c) => finiteOrNull(c.low)).filter((n) => n !== null);
+  if (highs.length === 0 || lows.length === 0) return null;
+  return Object.freeze({ support: rounded(Math.min(...lows), 10), resistance: rounded(Math.max(...highs), 10) });
+}
+
+function priceStructure(summary, candles) {
+  if (!Array.isArray(candles) || candles.length < 3 || summary.trend === null) return null;
+  if (summary.trend === 'UP') return 'HIGHER_HIGHS_HIGHER_LOWS';
+  if (summary.trend === 'DOWN') return 'LOWER_HIGHS_LOWER_LOWS';
+  return 'RANGE_OR_MIXED';
+}
+
 /**
  * Build one symbol block for one ladder step.
  *
@@ -232,6 +257,14 @@ function buildSymbolBlock(entry, timeframes, step) {
     }
     if (step.trend) compact.trend = summary.trend;
     if (step.volume) compact.volume_quote = summary.volume_quote;
+    // Entry evidence survives every reduction step; it is a two-candle compact
+    // sequence for M1/M3/M5, while higher timeframes are deliberately context.
+    compact.ohlcv = ['1', '3', '5'].includes(timeframe) ? compactCandles(series.get(timeframe), 2) : null;
+    if (step.extras) {
+      // M15/H1/H4 remain context summaries with observable levels.
+      compact.levels = observableLevels(series.get(timeframe));
+      compact.structure = priceStructure(summary, series.get(timeframe));
+    }
     compact.bars = summary.bars;
     stats[timeframe] = compact;
   }
@@ -243,7 +276,8 @@ function buildSymbolBlock(entry, timeframes, step) {
     bid !== null && ask !== null && bid > 0 ? rounded(((ask - bid) / bid) * 10000, 2) : null;
 
   /** @type {Record<string, unknown>} */
-  const block = { symbol, price, bid, ask, spread_bps: spreadBps };
+  const block = { symbol, price, bid, ask, spread_bps: spreadBps,
+    liquidity: { turnover_24h_usd: rounded(snapshot?.turnover24hUsd ?? snapshot?.turnover24h, 2), volume: rounded(snapshot?.volume, 6) } };
 
   if (step.extras) {
     block.funding_rate = rounded(snapshot?.fundingRate, 8);
