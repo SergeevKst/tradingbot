@@ -38,24 +38,13 @@ without a boundary reaction fails closed instead of inventing a side. Every setu
 still requires the Trader to state trigger, invalidation and post-cost outcome;
 it is never a forced entry.
 
-## Historical diagnostic evaluation and limitations
+## Independent historical evaluation and limitations
 
-The independent, read-only audit is the reproducible chronological evaluation in
-this checkout. It used Bybit public linear 1-minute klines after each of all 31
-accepted overnight decisions, with decision-time prompts segregated from 5/15/30m
-outcome bars (`.runtime/audit-overnight-demo-2026-12-03_04.md`, sources and
-method at lines 9-15, rows 17-55). This is chronological: no future candle was
-available to the decision reconstruction. Provenance is the durable Demo journal
-and public Bybit REST; the audit found non-empty data for 31/31 requests.
+In addition to the 31-record overnight diagnostic, `scripts/scalping_historical_eval.mjs` performs an offline, reproducible held-out evaluation against the committed raw Bybit V5 public linear BTCUSDT 15-minute response at `data/backtest/btcusdt-bybit-linear-2024-01-01-15m.json`. The input was requested for 2024-01-01T00:00:00Z..2024-01-11T00:00:00Z; the raw response is retained verbatim. The first 640 of 961 bars are chronologically separated and excluded from results; the final 321 bars are evaluated with static, non-fitted observable rules.
 
-The evaluation is diagnostic only: all 31 decisions were NO_TRADE and contain no
-direction, entry, stop, target or notional. Fees are known only as configured
-0.1% entry and exit; decision-time spread is recorded but future spread, fill
-path, tick/L2 and slippage are unavailable. Consequently the result is 31/31
-NO_TRADE records with descriptive 5/15/30m movement, no executable net-PnL and
-no profitability claim. A distinct held-out trade replay cannot be manufactured
-from those records; it remains an explicit unverified item pending archived
-historical candles and a fixed fill model.
+At every decision index the script supplies only `candles.slice(0,index)` to the prefilter; the current and later bars are outcome-only. It assumes 0.1% fee per side, 1 bps spread, 1 bps slippage and a four-bar (one-hour) horizon. Reproduce with `node scripts/scalping_historical_eval.mjs`; its checked-in result is `docs/evidence/scalping-historical-evaluation-2024-01.json`: 108 candidates, 32 positive after assumed costs, and mean net return -0.0027555575883983826. This is explicitly not a profitability claim: OHLCV cannot reconstruct intrabar fill order, queues, changing spreads, funding, liquidation or live execution.
+
+The 31 accepted overnight records remain a separate diagnostic: all were NO_TRADE and contain no direction, entry, stop, target or notional, so they cannot yield executable net PnL. The audit's future 5/15/30-minute bars were not used to reconstruct input. Fees in that audit were 0.1% entry/exit, but future spread, fill path, tick/L2 and slippage remain unavailable.
 
 ## Safety/accounting fixes
 
@@ -82,12 +71,8 @@ while paused.
 
 Targeted tests executed successfully:
 
-`node --test test/engine-budget.test.mjs test/demo-ops-engine.test.mjs test/trader-skills.test.mjs test/trader-prompt.test.mjs test/trader-decision-service.test.mjs`
+`node --test test/engine-budget.test.mjs test/demo-ops-engine.test.mjs test/market-gate.test.mjs test/trader-context.test.mjs test/trader-skills.test.mjs test/trader-prompt.test.mjs test/trader-decision-service.test.mjs`
 
-Result: 47 passed, 0 failed. This includes the pause/PARTIAL_CLOSE regression,
-next-estimate cap regression, actual-vs-estimated replay counters, and assembled
-skill-request evidence.
+Result: 79 passed, 0 failed. This includes paused PARTIAL_CLOSE and REEVALUATE normal/scan-failure regressions, next-estimate cap, actual-vs-estimated counters, assembled skill-request evidence, bounded OHLCV context, and an observable case for every named setup plus unavailable-data refusal.
 
-A prior broad test run exposed pre-existing unrelated Telegram prompt parsing
-failures (`telegram-guard`, `telegram-ideas`, `telegram-monitor`) and is not
-represented as a passing full suite.
+`node scripts/scalping_historical_eval.mjs` regenerated the checked-in held-out evaluation artifact above. A prior broad test run exposed pre-existing unrelated Telegram prompt parsing failures (`telegram-guard`, `telegram-ideas`, `telegram-monitor`) and is not represented as a passing full suite.

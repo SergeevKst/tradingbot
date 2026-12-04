@@ -8,7 +8,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { AI_SKIP, createFingerprintStore, createMarketGate, fingerprintPosition, fingerprintSnapshot, gateMetrics, positionDelta, prescreenSnapshot } from '../src/ai/market-gate.mjs';
+import { AI_SKIP, createFingerprintStore, createMarketGate, detectPotentialSetup, fingerprintPosition, fingerprintSnapshot, gateMetrics, positionDelta, prescreenSnapshot } from '../src/ai/market-gate.mjs';
 
 const T0 = Date.UTC(2026, 0, 1, 0, 0, 0);
 
@@ -173,4 +173,75 @@ test('GATE METRICS: never invents — a candleless snapshot yields null-guarded 
   assert.equal(metrics.price, 1);
   assert.equal(metrics.close, null);
   assert.equal(prescreenSnapshot({ symbol: 'XUSDT', lastPrice: 1 }).candidate, false);
+});
+
+function candle(start, open, high, low, close, volume = 100) {
+  return { startTime: start, open, high, low, close, volume, turnover: close * volume };
+}
+
+function snapshotWithCandles(candles) {
+  const last = candles.at(-1);
+  return {
+    symbol: 'SETUPUSDT', timestamp: new Date(last.startTime + 900_000).toISOString(),
+    lastPrice: last.close, markPrice: last.close, bid: last.close * 0.9999, ask: last.close * 1.0001,
+    turnover24hUsd: 1e9, fundingRate: 0, candlesByTimeframe: { '15': candles }, candleTimeframe: '15', candles,
+  };
+}
+
+function trendThenRange() {
+  const candles = [];
+  let price = 100;
+  for (let index = 0; index < 98; index += 1) {
+    const open = price; price *= 1.002;
+    candles.push(candle(T0 + index * 900_000, open, price * 1.001, open * 0.999, price));
+  }
+  // Twenty observed bars establish bounded support/resistance without changing
+  // the pre-existing longer bullish EMA state.
+  for (let index = 98; index < 120; index += 1) {
+    const open = index % 2 === 0 ? 128 : 129;
+    const close = index % 2 === 0 ? 129 : 128;
+    candles.push(candle(T0 + index * 900_000, open, 130, 127, close));
+  }
+  return candles;
+}
+
+test('PRE-SCREEN: recognizes every named setup from closed observable candles', () => {
+  const base = trendThenRange();
+  const scenarios = [
+    ['BREAKOUT', [...base.slice(0, -1), candle(T0 + 119 * 900_000, 130, 132, 129.9, 131, 200)]],
+    ['RETEST', [...base.slice(0, -2), candle(T0 + 118 * 900_000, 129, 132, 128.5, 131, 120), candle(T0 + 119 * 900_000, 129.8, 130.4, 129.7, 130.2, 120)]],
+    ['LEVEL_BOUNCE', [...base.slice(0, -1), candle(T0 + 119 * 900_000, 127.5, 129, 126.9, 128.5, 120)]],
+    ['MOMENTUM_CONTINUATION', [...base.slice(0, -1), candle(T0 + 119 * 900_000, 129, 130, 128.8, 129.8, 120)]],
+  ];
+  for (const [name, candles] of scenarios) {
+    const setup = detectPotentialSetup(snapshotWithCandles(candles));
+    assert.equal(setup?.name, name, name);
+    assert.equal(prescreenSnapshot(snapshotWithCandles(candles)).setup, name, `${name} survives the pre-screen`);
+  }
+
+  // A pullback is a counter candle and a trend-side recovery near the existing
+  // high, keeping the EMA trend context intact.
+  const pullback = trendThenRange();
+  pullback.splice(-2, 2,
+    candle(T0 + 118 * 900_000, 129.5, 130, 127.5, 128, 120),
+    candle(T0 + 119 * 900_000, 127.8, 129.5, 127.7, 129, 120));
+  assert.equal(detectPotentialSetup(snapshotWithCandles(pullback))?.name, 'PULLBACK');
+});
+
+test('PRE-SCREEN: range boundary reactions are distinct; unavailable candle fields fail closed', () => {
+  const candles = [];
+  for (let index = 0; index < 120; index += 1) {
+    const open = index % 2 === 0 ? 101 : 100;
+    const close = index % 2 === 0 ? 100 : 101;
+    candles.push(candle(T0 + index * 900_000, open, 102, 99, close));
+  }
+  candles[candles.length - 1] = candle(T0 + 119 * 900_000, 98.8, 101.5, 98.9, 99.2);
+  const range = snapshotWithCandles(candles);
+  assert.equal(detectPotentialSetup(range)?.name, 'RANGE_TRADING');
+  assert.equal(prescreenSnapshot(range).setup, 'RANGE_TRADING');
+
+  const unavailable = snapshotWithCandles(candles.map((row, index) => index === 110 ? { ...row, high: undefined } : row));
+  assert.equal(detectPotentialSetup(unavailable), null);
+  assert.equal(prescreenSnapshot(unavailable).candidate, false);
+  assert.ok(prescreenSnapshot(unavailable).reasons.includes('NO_SETUP'));
 });

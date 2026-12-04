@@ -158,31 +158,71 @@ export function prescreenSnapshot(snapshot, limits = {}) {
   if (m.turnover === null || m.turnover < minTurnoverUsd) reasons.push('LIQUIDITY_SANITY');
   if (m.fundingRate !== null && Math.abs(m.fundingRate) > maxFundingAbs) reasons.push('FUNDING_SANITY');
   if (reasons.length > 0) return Object.freeze({ candidate: false, direction: null, reasons: Object.freeze(reasons) });
-  const direction = m.trend === 'UP' ? 'LONG' : m.trend === 'DOWN' ? 'SHORT' : null;
   const setup = detectPotentialSetup(snapshot, limits);
-  if (direction === null || setup === null) reasons.push('NO_SETUP');
-  return Object.freeze({ candidate: direction !== null && setup !== null, direction: setup === null ? null : direction, setup, reasons: Object.freeze(reasons) });
+  if (setup === null) reasons.push('NO_SETUP');
+  return Object.freeze({ candidate: setup !== null, direction: setup?.direction ?? null, setup: setup?.name ?? null, reasons: Object.freeze(reasons) });
 }
 
 /**
- * Detect an observable potential setup, not a trade recommendation. This lets
- * continuation, pullback, breakout/retest, level-bounce and range candidates
- * reach the Trader without requiring all timeframes to agree.
+ * Detect a potential setup from closed primary-timeframe candles only.  These
+ * are deliberately observable predicates, not a signal generator: no setup is
+ * returned when the candle window or a required level is unavailable.
+ *
+ * Priority is specific before general (breakout/retest/bounce before momentum),
+ * so an admitted request names the evidence that made it eligible. `direction`
+ * is a hypothesis for the Trader to verify, never an execution instruction.
  */
 export function detectPotentialSetup(snapshot, limits = {}) {
   const m = gateMetrics(snapshot, limits.primaryTimeframe);
-  if (m.trend === null || m.rangePosition === null || m.emaTrendPct === null) return null;
+  const series = candleSeriesByTimeframe(snapshot ?? {});
+  const candles = m.timeframe === null ? [] : series.get(m.timeframe) ?? [];
+  if (candles.length < 30 || m.rangePosition === null || m.emaTrendPct === null || m.trend === null) return null;
+  // A partial OHLCV row is unavailable evidence, not permission to infer a
+  // setup from the remaining fields. Refuse the whole decision-time window.
+  if (candles.some((candle) => ['open', 'high', 'low', 'close', 'volume'].some((field) => finite(candle?.[field]) === null))) return null;
   const edge = finite(limits.breakoutZonePct) ?? 0.10;
   const trendFloor = finite(limits.minTrendPct) ?? 0.15;
-  const strong = Math.abs(m.emaTrendPct) >= trendFloor;
-  const bullish = m.trend === 'UP';
-  const atEdge = bullish ? m.rangePosition >= 1 - edge : m.rangePosition <= edge;
-  const pullback = m.rangePosition >= 0.30 && m.rangePosition <= 0.70;
-  // A neutral range needs a separately observed boundary reaction; summaries
-  // alone are insufficient and must fail closed rather than invent a side.
-  if (!strong) return null;
-  if (atEdge) return 'MOMENTUM_CONTINUATION_OR_BREAKOUT';
-  if (strong && pullback) return 'PULLBACK_OR_LEVEL_BOUNCE_OR_RETEST';
+  const tolerance = finite(limits.levelTolerancePct) ?? 0.002;
+  const last = candles.at(-1);
+  const previous = candles.at(-2);
+  // Exclude the last two bars: RETEST needs the penultimate bar to be able to
+  // close beyond a level that was observed before it. Including it would make
+  // `prevClose > resistance` impossible because its own high becomes resistance.
+  const prior = candles.slice(-22, -2);
+  const resistance = Math.max(...prior.map((c) => finite(c.high) ?? -Infinity));
+  const support = Math.min(...prior.map((c) => finite(c.low) ?? Infinity));
+  const close = finite(last?.close); const open = finite(last?.open);
+  const prevClose = finite(previous?.close);
+  const high = finite(last?.high); const low = finite(last?.low);
+  if ([resistance, support, close, open, prevClose, high, low].some((x) => x === null || !Number.isFinite(x)) || resistance <= support) return null;
+  const strongUp = m.trend === 'UP' && m.emaTrendPct >= trendFloor;
+  const strongDown = m.trend === 'DOWN' && m.emaTrendPct <= -trendFloor;
+  const near = (price, level) => Math.abs(price - level) / level <= tolerance;
+  const bullishBar = close > open; const bearishBar = close < open;
+
+  // Retest requires a prior close beyond the level, then a current touch and
+  // close back on the breakout side. It must precede generic BREAKOUT because a
+  // valid retest closes beyond the old level by definition.
+  if (strongUp && prevClose > resistance && low <= resistance * (1 + tolerance) && close >= resistance) return Object.freeze({ name: 'RETEST', direction: 'LONG' });
+  if (strongDown && prevClose < support && high >= support * (1 - tolerance) && close <= support) return Object.freeze({ name: 'RETEST', direction: 'SHORT' });
+  // A pullback is a counter candle followed by a trend-side recovery. The
+  // longer EMA supplies context; its current close need not sit mid-range,
+  // because a shallow pullback can happen near a continuing range edge.
+  if (strongUp && bullishBar && close > prevClose && prevClose < finite(previous?.open)) return Object.freeze({ name: 'PULLBACK', direction: 'LONG' });
+  if (strongDown && bearishBar && close < prevClose && prevClose > finite(previous?.open)) return Object.freeze({ name: 'PULLBACK', direction: 'SHORT' });
+  // A close outside a previously observed boundary is a breakout; the range is
+  // intentionally taken before the newest candle to avoid self-confirmation.
+  if (close > resistance) return Object.freeze({ name: 'BREAKOUT', direction: 'LONG' });
+  if (close < support) return Object.freeze({ name: 'BREAKOUT', direction: 'SHORT' });
+  // Level bounces are explicit wick/touch + reversal-body observations within a
+  // trend; neutral conditions instead use the explicit RANGE_TRADING branch.
+  if (strongUp && low <= support * (1 + tolerance) && bullishBar && close > support) return Object.freeze({ name: 'LEVEL_BOUNCE', direction: 'LONG' });
+  if (strongDown && high >= resistance * (1 - tolerance) && bearishBar && close < resistance) return Object.freeze({ name: 'LEVEL_BOUNCE', direction: 'SHORT' });
+  if (strongUp && m.rangePosition >= 1 - edge && bullishBar && close > prevClose) return Object.freeze({ name: 'MOMENTUM_CONTINUATION', direction: 'LONG' });
+  if (strongDown && m.rangePosition <= edge && bearishBar && close < prevClose) return Object.freeze({ name: 'MOMENTUM_CONTINUATION', direction: 'SHORT' });
+  // Neutral/range cases are admitted only at a visible boundary reversal.
+  if (!strongUp && !strongDown && m.rangePosition <= edge && bullishBar && near(low, support)) return Object.freeze({ name: 'RANGE_TRADING', direction: 'LONG' });
+  if (!strongUp && !strongDown && m.rangePosition >= 1 - edge && bearishBar && near(high, resistance)) return Object.freeze({ name: 'RANGE_TRADING', direction: 'SHORT' });
   return null;
 }
 

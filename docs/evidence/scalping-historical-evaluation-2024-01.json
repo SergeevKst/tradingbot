@@ -1,0 +1,60 @@
+{
+  "provenance": "Committed Bybit V5 public linear BTCUSDT 15-minute response, requested 2024-01-01T00:00:00Z..2024-01-11T00:00:00Z; raw response retained verbatim.",
+  "bars": 961,
+  "chronological_split": {
+    "calibration_only_bars": 640,
+    "held_out_evaluation_bars": 321,
+    "policy": "static observable rules; no parameter fitting or result-driven selection"
+  },
+  "no_future_data": "Each decision uses candles.slice(0,index); candle[index] and later are outcome-only.",
+  "assumptions": {
+    "fee_per_side": 0.001,
+    "spread_bps": 1,
+    "slippage_bps": 1,
+    "horizon_bars": 4,
+    "interval": "15m"
+  },
+  "result": {
+    "candidates": 80,
+    "positive_after_assumed_costs": 24,
+    "mean_net_after_assumed_costs": -0.0025887637560804105,
+    "first_five": [
+      {
+        "decision_time": "2024-01-07T16:45:00.000Z",
+        "setup": "BREAKOUT",
+        "direction": "SHORT",
+        "gross_return": -0.0033718251113316667,
+        "net_after_assumed_costs": -0.005571825111331667
+      },
+      {
+        "decision_time": "2024-01-07T22:45:00.000Z",
+        "setup": "BREAKOUT",
+        "direction": "SHORT",
+        "gross_return": -0.0016642652610844627,
+        "net_after_assumed_costs": -0.0038642652610844626
+      },
+      {
+        "decision_time": "2024-01-07T23:15:00.000Z",
+        "setup": "BREAKOUT",
+        "direction": "SHORT",
+        "gross_return": -0.0019497811353532785,
+        "net_after_assumed_costs": -0.004149781135353279
+      },
+      {
+        "decision_time": "2024-01-07T23:30:00.000Z",
+        "setup": "RETEST",
+        "direction": "SHORT",
+        "gross_return": -0.0027278562259306803,
+        "net_after_assumed_costs": -0.00492785622593068
+      },
+      {
+        "decision_time": "2024-01-08T00:00:00.000Z",
+        "setup": "PULLBACK",
+        "direction": "SHORT",
+        "gross_return": 0.0006386701063613824,
+        "net_after_assumed_costs": -0.0015613298936386177
+      }
+    ]
+  },
+  "limitations": "OHLCV cannot reconstruct intrabar fills, queue position, changing spread, liquidation, funding, or live execution. This diagnostic is not a profitability claim."
+}
