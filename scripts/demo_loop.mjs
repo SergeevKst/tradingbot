@@ -4,6 +4,7 @@ import { access, mkdir, open, readFile, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { randomUUID } from 'node:crypto';
 import { loadConfig } from '../src/config/env.mjs';
 import { loadDemoCredentials, DEMO_SYMBOL } from '../src/config/demo.mjs';
 import { createBybitDemoRestClient } from '../src/demo/rest-client.mjs';
@@ -118,26 +119,34 @@ async function bounded(step, operation) {
   }
 }
 
-/** Reclaim only a lock whose recorded owner is demonstrably no longer alive. */
-export async function acquireLock(file, { pid = process.pid, isPidAlive = (ownerPid) => {
-  try { process.kill(ownerPid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
-} } = {}) {
+/**
+ * Acquire the DEMO single-loop guard without stale-lock takeover.
+ *
+ * Node has no portable compare-and-swap or advisory-file-lock primitive. An
+ * unlink/recreate "reclaim" lets competing supervisors erase a newly created
+ * lock after both observed one stale PID, creating two loops. Refusing every
+ * existing lock is fail-closed: an operator must inspect and remove an orphan
+ * explicitly rather than risking duplicate DEMO orders.
+ */
+export async function acquireLock(file, { pid = process.pid, token = randomUUID() } = {}) {
   await mkdir(dirname(file), { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const handle = await open(file, 'wx');
-      await handle.writeFile(String(pid));
-      return async () => { await handle.close(); await rm(file, { force: true }); };
-    } catch (error) {
-      if (error?.code !== 'EEXIST' || attempt > 0) throw error?.code === 'EEXIST' ? new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution.`) : error;
-      const ownerPid = Number.parseInt((await readFile(file, 'utf8')).trim(), 10);
-      if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0 || isPidAlive(ownerPid)) {
-        throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution.`);
-      }
-      await rm(file, { force: true });
+  let handle;
+  try {
+    handle = await open(file, 'wx');
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution (automatic stale-lock takeover is disabled).`);
     }
+    throw error;
   }
-  throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution.`);
+  const owner = JSON.stringify({ pid, token });
+  await handle.writeFile(owner, 'utf8');
+  return async () => {
+    await handle.close();
+    // Do not erase a lock that explicit operator recovery may have replaced.
+    const current = await readFile(file, 'utf8').catch((error) => error?.code === 'ENOENT' ? null : Promise.reject(error));
+    if (current === owner) await rm(file, { force: true });
+  };
 }
 
 export async function runDemoLoop(dependencies = {}) {

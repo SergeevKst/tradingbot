@@ -87,15 +87,20 @@ test('DEMO unavailable trader makes a zero-spend non-decision', async () => {
   });
 });
 
-test('DEMO loop lock reclaims only a demonstrated-dead owner and never a live owner', async () => {
+test('DEMO loop lock never reclaims an existing owner, including concurrent stale-lock reclaimers', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'demo-loop-lock-'));
   const lockFile = path.join(directory, 'loop.lock');
   await fs.writeFile(lockFile, '12345', 'utf8');
-  const release = await acquireLock(lockFile, { pid: 45678, isPidAlive: () => false });
-  assert.equal(await fs.readFile(lockFile, 'utf8'), '45678');
+  const attempts = await Promise.allSettled([
+    acquireLock(lockFile, { pid: 45678, token: 'reclaimer-a' }),
+    acquireLock(lockFile, { pid: 45679, token: 'reclaimer-b' }),
+  ]);
+  assert.deepEqual(attempts.map((attempt) => attempt.status), ['rejected', 'rejected']);
+  assert.equal(await fs.readFile(lockFile, 'utf8'), '12345');
+  const freshLock = path.join(directory, 'fresh.lock');
+  const release = await acquireLock(freshLock, { pid: 45678, token: 'owner-token' });
+  assert.equal(await fs.readFile(freshLock, 'utf8'), JSON.stringify({ pid: 45678, token: 'owner-token' }));
   await release();
-  await fs.writeFile(lockFile, '12345', 'utf8');
-  await assert.rejects(() => acquireLock(lockFile, { pid: 45678, isPidAlive: () => true }), /refusing concurrent execution/);
   await fs.rm(directory, { recursive: true, force: true });
 });
 
