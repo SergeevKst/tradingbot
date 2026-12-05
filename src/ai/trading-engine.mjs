@@ -377,7 +377,26 @@ export function createTradingEngine(options) {
       : (!Array.isArray(snapshots) || snapshots.length < minSnapshots
         ? 'INCOMPLETE_SNAPSHOT'
         : (usable.length !== snapshots.length || usable.length < minSnapshots ? 'STALE_SNAPSHOT' : null));
-    const positions = await session.getOpenPositions();
+    async function reconcilePositions() {
+      try {
+        return await session.getOpenPositions();
+      } catch (error) {
+        // A private-account read is the admission boundary. Do not guess that
+        // the account is flat after a timeout/VPN loss: retain exchange-side
+        // protection and try reconciliation again on the next cadence, but
+        // block all new entries while the exchange state is unknown.
+        const message = error instanceof Error ? error.message : String(error);
+        logger.warn('exchange position state unavailable; entries blocked pending reconciliation', { error: message });
+        await record(JOURNAL_EVENT.RUNTIME_ERROR, null, 'EXCHANGE_STATE_UNKNOWN', {
+          stage: 'get_open_positions', retryable: true, message,
+        }).catch((journalError) => logger.error('failed to persist exchange-state failure', { error: journalError instanceof Error ? journalError.message : String(journalError) }));
+        return null;
+      }
+    }
+    const positions = await reconcilePositions();
+    if (positions === null) {
+      return { status: 'EXCHANGE_STATE_UNKNOWN', events: [], protectionOnly: true, entry: { status: 'EXCHANGE_STATE_UNKNOWN' } };
+    }
     const positionSnapshots = new Map(usable.map((snapshot) => [snapshot.symbol, snapshot]));
     for (const position of positions) {
       if (positionSnapshots.has(position.symbol) || typeof options.marketData.getSnapshot !== 'function') continue;
@@ -415,7 +434,12 @@ export function createTradingEngine(options) {
     if (scanStatus) return { status: scanStatus, events: await protectPositions(positions), protectionOnly: true };
     const marketOutcomes = [];
     for (const snapshot of usable) marketOutcomes.push([snapshot, await session.onMarketUpdate(snapshot)]);
-    const events = await protectPositions(await session.getOpenPositions());
+    // Reconcile again after market updates. This read must have the same
+    // fail-closed behavior as the initial admission check: a mid-cycle VPN/API
+    // failure may not escape the loop or trigger an entry using stale state.
+    const refreshedPositions = await reconcilePositions();
+    if (refreshedPositions === null) return { status: 'EXCHANGE_STATE_UNKNOWN', events: [], protectionOnly: true, entry: { status: 'EXCHANGE_STATE_UNKNOWN' } };
+    const events = await protectPositions(refreshedPositions);
     if (paused) {
       await record(JOURNAL_EVENT.AI_DECISION_REJECTED, null, AI_SKIP.PAUSED, { kind: 'gate_skip', detail: 'operator pause is armed; deterministic protection continues' });
       return { status: 'PAUSED', events };

@@ -94,6 +94,10 @@ export const JOURNAL_EVENT = Object.freeze({
   // in the path. `TRADE_PLAN_REEVALUATE` records why a fresh decision is needed.
   TRADE_PLAN_ACTION: 'TRADE_PLAN_ACTION',
   TRADE_PLAN_REEVALUATE: 'TRADE_PLAN_REEVALUATE',
+  // Runtime boundaries are persisted independently from stdout so an operator
+  // can reconstruct outages and launchd restarts after the fact.
+  RUNTIME_ERROR: 'RUNTIME_ERROR',
+  PROCESS_EXIT: 'PROCESS_EXIT',
 });
 
 /** @type {readonly string[]} */

@@ -14,7 +14,7 @@ test('DEMO smoke confirms post-entry position state through the session adapter'
   assert.doesNotMatch(source, /waitForPosition\(client\)/);
   assert.doesNotMatch(source, /entrySubmissionAttempted && openPosition\(await client\.getPositions/);
   const postEntrySource = source.slice(source.indexOf('entrySubmissionAttempted = true'));
-  assert.doesNotMatch(postEntrySource, /client\.getPositions\(/);
+  assert.match(postEntrySource, /client\.getPositions\(DEMO_SCOPE\)/, 'final account-wide FLAT verification is exchange-authoritative');
 });
 
 test('DEMO config requires explicit flag and rejects every non-demo Bybit host', () => {

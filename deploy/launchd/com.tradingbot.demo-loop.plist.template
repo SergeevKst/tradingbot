@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.tradingbot.demo-loop</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/REPLACE_ME/.nvm/versions/node/REPLACE_NODE_VERSION/bin/node</string>
+    <string>--env-file=.env</string>
+    <string>scripts/demo_supervisor.mjs</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/REPLACE_ME/work/tradingbot-kanban</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/Users/REPLACE_ME/Library/Logs/tradingbot-demo-loop.out.log</string>
+  <key>StandardErrorPath</key><string>/Users/REPLACE_ME/Library/Logs/tradingbot-demo-loop.err.log</string>
+</dict>
+</plist>

@@ -125,11 +125,13 @@ test('G-5: buildGuardPrompt version is risk-guard-v2 with expected payload keys'
   const prompt = buildGuardPrompt({ idea: makeIdea(), market: { symbol: {} }, sentiment: '', news: '' });
   assert.equal(prompt.version, 'risk-guard-v2');
   assert.equal(prompt.version, RISK_FILTER_PROMPT_VERSION);
-  const parsed = JSON.parse(prompt.user);
-  assert.ok('idea' in parsed);
-  assert.ok('market' in parsed);
-  assert.ok('sentiment' in parsed);
-  assert.ok('news' in parsed);
+  const [sharedRaw, specificRaw] = prompt.user.replace('SHARED CONTEXT:\n', '').split('\n\nIDEA TO VALIDATE:\n');
+  const shared = JSON.parse(sharedRaw);
+  const specific = JSON.parse(specificRaw);
+  assert.ok('idea' in specific);
+  assert.ok('market' in specific);
+  assert.ok('sentiment' in specific);
+  assert.ok('news' in shared);
 });
 
 test('G-5: guard prompt does not contain "widen the stop"', () => {

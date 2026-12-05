@@ -18,6 +18,8 @@
     "paper:smoke": "node scripts/paper_smoke_run.mjs",
     "paper:loop": "node --env-file=.env scripts/paper_engine_loop.mjs",
     "demo:loop": "node --env-file=.env scripts/demo_loop.mjs",
+    "demo:supervise": "node --env-file=.env scripts/demo_supervisor.mjs",
+    "demo:telegram": "node --env-file=.env scripts/demo_telegram_ops.mjs",
     "ops:status": "node --env-file=.env scripts/ops_status.mjs",
     "ops:pause": "node --env-file=.env scripts/ops_control.mjs pause",
     "ops:resume": "node --env-file=.env scripts/ops_control.mjs resume",

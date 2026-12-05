@@ -58,6 +58,24 @@ export async function createDemoTrader({ config, providerConfig, transport, jour
   return { trader: createControlledDemoTrader(artifact, journal), name: 'controlled-demo-verdict' };
 }
 
+/**
+ * Preserve deterministic reconciliation and exchange-side protection when the
+ * optional model is disabled or temporarily unavailable.  This has no order
+ * surface: it is intentionally a non-decision that the engine retries on its
+ * normal cadence once provider access returns.
+ */
+export function createUnavailableDemoTrader(reason = 'AI_UNAVAILABLE') {
+  return Object.freeze({
+    async decide() {
+      return {
+        ok: false,
+        status: reason,
+        telemetry: { cost: { estimated: false, spent: false, input: 0, output: 0, unit: 'tokens' } },
+      };
+    },
+  });
+}
+
 /** Bind the standard DEMO loop to its explicit file-backed emergency control. */
 export function createDemoKillSwitchRefresh({ session, killSwitchFile, exists = async (file) => {
   try { await access(file, constants.F_OK); return true; } catch (error) { if (error?.code === 'ENOENT') return false; throw error; }
@@ -100,16 +118,26 @@ async function bounded(step, operation) {
   }
 }
 
-async function acquireLock(file) {
+/** Reclaim only a lock whose recorded owner is demonstrably no longer alive. */
+export async function acquireLock(file, { pid = process.pid, isPidAlive = (ownerPid) => {
+  try { process.kill(ownerPid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+} } = {}) {
   await mkdir(dirname(file), { recursive: true });
-  try {
-    const handle = await open(file, 'wx');
-    await handle.writeFile(String(process.pid));
-    return async () => { await handle.close(); await rm(file, { force: true }); };
-  } catch (error) {
-    if (error?.code === 'EEXIST') throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution.`);
-    throw error;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const handle = await open(file, 'wx');
+      await handle.writeFile(String(pid));
+      return async () => { await handle.close(); await rm(file, { force: true }); };
+    } catch (error) {
+      if (error?.code !== 'EEXIST' || attempt > 0) throw error?.code === 'EEXIST' ? new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution.`) : error;
+      const ownerPid = Number.parseInt((await readFile(file, 'utf8')).trim(), 10);
+      if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0 || isPidAlive(ownerPid)) {
+        throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution.`);
+      }
+      await rm(file, { force: true });
+    }
   }
+  throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution.`);
 }
 
 export async function runDemoLoop(dependencies = {}) {
@@ -163,16 +191,17 @@ export async function runDemoLoop(dependencies = {}) {
     }), riskConfig: config.risk, journal, stateFile, killSwitch });
     const refreshKillSwitch = createDemoKillSwitchRefresh({ session, killSwitchFile: config.engine.killSwitchFile, exists: dependencies.exists });
     const providerConfig = (dependencies.loadTraderProviderConfig ?? loadTraderProviderConfig)();
-    if (!providerConfig.enabled) throw new Error('demo:loop requires AI_TRADER_ENABLED=true; refusing a disabled Trader.');
-    const traderSource = await createDemoTrader({
-      config,
-      providerConfig,
-      transport: (dependencies.createCodexCliTransport ?? createCodexCliTransport)({ command: providerConfig.command, timeoutMs: providerConfig.timeoutMs, maxCallsPerHour: providerConfig.maxCallsPerHour, env: providerConfig.childEnv, logger }),
-      journal: session.journal,
-      logger,
-      readArtifact: dependencies.readArtifact ?? readFile,
-      createCodexTrader: dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig,
-    });
+    const traderSource = providerConfig.enabled
+      ? await createDemoTrader({
+        config,
+        providerConfig,
+        transport: (dependencies.createCodexCliTransport ?? createCodexCliTransport)({ command: providerConfig.command, timeoutMs: providerConfig.timeoutMs, maxCallsPerHour: providerConfig.maxCallsPerHour, env: providerConfig.childEnv, logger }),
+        journal: session.journal,
+        logger,
+        readArtifact: dependencies.readArtifact ?? readFile,
+        createCodexTrader: dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig,
+      })
+      : { trader: createUnavailableDemoTrader('AI_DISABLED'), name: 'ai-unavailable' };
     const trader = traderSource.trader;
     const publicAdapter = dependencies.publicAdapter ?? createRestMarketDataAdapter({ baseUrl: config.bybitBaseUrl, category: 'linear', timeoutMs: config.paper.market.requestTimeoutMs });
     // Goal 2: the TOP-10 scan replaces the BTCUSDT-only snapshot path. The

@@ -59,10 +59,11 @@ test('buildMonitorPrompt/buildStopcheckPrompt versions and payload keys', () => 
   const stopcheck = buildStopcheckPrompt({ position: { symbol: 'BTCUSDT' }, market: {}, newsText: '' });
   assert.equal(stopcheck.version, 'stopcheck-v2');
   assert.equal(stopcheck.version, STOPCHECK_PROMPT_VERSION);
-  const mUser = JSON.parse(monitor.user);
+  const [newsRaw, positionRaw] = monitor.user.replace('NEWS:\n', '').split('\n\nPOSITION:\n');
+  const mUser = JSON.parse(positionRaw);
   assert.ok('position' in mUser);
   assert.ok('market' in mUser);
-  assert.ok('news' in mUser);
+  assert.ok('news' in JSON.parse(newsRaw));
 });
 
 test('MONITOR_SYSTEM_PROMPT does not contain TRAIL or newStop', () => {

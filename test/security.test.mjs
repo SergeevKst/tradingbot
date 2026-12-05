@@ -751,6 +751,7 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     'src/telegram/ai-effect-gateway.mjs',
     'src/telegram/bot.mjs',
     'src/telegram/deepseek-client.mjs',
+    'src/telegram/demo-ops.mjs',
     'src/telegram/execute.mjs',
     'src/telegram/ideas.mjs',
     'src/telegram/market-summary.mjs',

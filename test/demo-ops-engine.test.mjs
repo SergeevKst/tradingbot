@@ -230,6 +230,42 @@ for (const scanFails of [false, true]) {
   });
 }
 
+test('EXCHANGE STATE: a timed-out position read blocks entries, journals the outage, and resumes on reconciliation', async () => {
+  const trader = countingTrader();
+  const { engine, events, session } = harness({ trader });
+  let unavailable = true;
+  session.getOpenPositions = async () => {
+    if (unavailable) throw new Error('VPN disconnected');
+    return [];
+  };
+
+  const blocked = await engine.cycle();
+  assert.equal(blocked.status, 'EXCHANGE_STATE_UNKNOWN');
+  assert.equal(trader.calls.length, 0, 'AI and entry admission are not reached while account state is unknown');
+  assert.ok(events.some((event) => event.eventType === JOURNAL_EVENT.RUNTIME_ERROR && event.reason === 'EXCHANGE_STATE_UNKNOWN'));
+
+  unavailable = false;
+  const recovered = await engine.cycle();
+  assert.equal(recovered.status, 'OK');
+  assert.equal(trader.calls.length, 1, 'the next successful reconciliation reopens normal analysis without restart');
+});
+
+test('EXCHANGE STATE: a mid-cycle reconciliation timeout also fails closed without a process error', async () => {
+  const trader = countingTrader();
+  const { engine, events, session } = harness({ trader });
+  let reads = 0;
+  session.getOpenPositions = async () => {
+    reads += 1;
+    if (reads === 2) throw new Error('Bybit request timeout');
+    return [];
+  };
+
+  const blocked = await engine.cycle();
+  assert.equal(blocked.status, 'EXCHANGE_STATE_UNKNOWN');
+  assert.equal(trader.calls.length, 0, 'a later unknown state cannot admit an entry from stale reconciliation');
+  assert.ok(events.some((event) => event.eventType === JOURNAL_EVENT.RUNTIME_ERROR && event.reason === 'EXCHANGE_STATE_UNKNOWN'));
+});
+
 test('GLOBAL caps stay hard across lanes: 100/100 spent refuses test AND ops on the daily cap', async () => {
   const { budgetRefusal, replayEngineBudget } = await import('../src/ai/engine-budget.mjs');
   const filled = replayEngineBudget([
