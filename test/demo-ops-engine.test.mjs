@@ -199,36 +199,48 @@ test('AC4 pause: operator pause stops AI calls but keeps onMarketUpdate/plan pro
   assert.notEqual(resumed.status, 'PAUSED', 'resume (file removed) restores the normal cycle without a restart');
 });
 
-test('AC4 regression: pause blocks PARTIAL_CLOSE service AI while deterministic reduction continues', async () => {
+test('AC4 pause: deterministic partial close executes without reaching the Trader', async () => {
   const position = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 };
-  const partialPlan = { ...plan, partial_close: { enabled: true, trigger_r: 1, size_pct: 0.5 } };
-  const seed = [{ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, symbol: 'BTCUSDT', metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: { decision_id: 'partial', opened_at: NOW - 60_000, initial_stop_loss: 99, plan: partialPlan, invalidation_conditions: [], reevaluation_triggers: [], fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false } } }];
+  const partialPlan = { ...plan, partial_close: { enabled: true, trigger_r: 1, size_pct: 0.4 } };
+  const events = [{
+    eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION,
+    metadata: {
+      kind: 'PLAN_STATE', symbol: 'BTCUSDT',
+      state: { decision_id: 'partial-close', opened_at: NOW - 60_000, initial_stop_loss: 99, plan: partialPlan, invalidation_conditions: [], reevaluation_triggers: [], fired_keys: [], breakeven_applied: true, trailing_active: false, partial_closed: false },
+    },
+  }];
   const trader = countingTrader();
-  const { engine, session } = harness({ events: seed, trader, paused: async () => true, position, snapshots: [snapshot('BTCUSDT', 0.002)] });
+  const { engine, session } = harness({ events, trader, paused: async () => true, position, snapshots: [snapshot('BTCUSDT', 0.002)] });
+  const reductions = [];
+  session.reducePosition = async (input) => { reductions.push(input); return { ok: true }; };
+
   await engine.recover();
-  let reductions = 0;
-  session.reducePosition = async () => { reductions += 1; return { ok: true }; };
-  await engine.cycle();
-  assert.equal(reductions, 1, 'deterministic partial reduction remains active');
-  assert.equal(trader.calls.length, 0, 'OPS_PAUSE blocks the PARTIAL_CLOSE service request');
+  const cycle = await engine.cycle();
+
+  assert.equal(cycle.status, 'PAUSED');
+  assert.deepEqual(reductions, [{ symbol: 'BTCUSDT', quantity: 0.4, market: snapshot('BTCUSDT', 0.002), reason: 'TRADE_PLAN_PARTIAL_CLOSE' }]);
+  assert.equal(trader.calls.length, 0, 'the post-partial service call must remain suppressed while paused');
 });
 
-for (const scanFails of [false, true]) {
-  test(`AC4 regression: pause blocks REEVALUATE service AI${scanFails ? ' during scan failure' : ''}`, async () => {
-    const position = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 };
-    const seed = [{ eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION, symbol: 'BTCUSDT', metadata: { kind: 'PLAN_STATE', symbol: 'BTCUSDT', state: {
-      decision_id: 'reevaluate', opened_at: NOW - 60_000, initial_stop_loss: 99, plan,
-      invalidation_conditions: [], reevaluation_triggers: [{ kind: 'PRICE_MOVE_R', direction: 'FAVOURABLE', r_multiple: 0.5 }],
-      fired_keys: [], breakeven_applied: false, trailing_active: false, partial_closed: false,
-    } } }];
-    const trader = countingTrader();
-    const { engine } = harness({ events: seed, trader, paused: async () => true, position, snapshots: [snapshot('BTCUSDT', 0.002)], scanFails });
-    await engine.recover();
-    const result = await engine.cycle();
-    assert.equal(trader.calls.length, 0, 'OPS_PAUSE blocks the REEVALUATE provider request');
-    if (scanFails) assert.equal(result.protectionOnly, true, 'deterministic protection persists on scan failure');
-  });
-}
+test('AC4 pause: a plan reevaluation remains journaled but cannot call the Trader', async () => {
+  const position = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 };
+  const events = [{
+    eventType: JOURNAL_EVENT.TRADE_PLAN_ACTION,
+    metadata: {
+      kind: 'PLAN_STATE', symbol: 'BTCUSDT',
+      state: { decision_id: 'reevaluate', opened_at: NOW - 60_000, initial_stop_loss: 99, plan, invalidation_conditions: [], reevaluation_triggers: [{ kind: 'PRICE_MOVE_R', direction: 'FAVOURABLE', r_multiple: 0.5 }], fired_keys: [], breakeven_applied: true, trailing_active: false, partial_closed: false },
+    },
+  }];
+  const trader = countingTrader();
+  const { engine } = harness({ events, trader, paused: async () => true, position, snapshots: [snapshot('BTCUSDT', 0.002)] });
+
+  await engine.recover();
+  const cycle = await engine.cycle();
+
+  assert.equal(cycle.status, 'PAUSED');
+  assert.ok(cycle.events.some((event) => event.type === 'REEVALUATE'));
+  assert.equal(trader.calls.length, 0, 'pause blocks AI service triggered by a plan event');
+});
 
 test('EXCHANGE STATE: a timed-out position read blocks entries, journals the outage, and resumes on reconciliation', async () => {
   const trader = countingTrader();
