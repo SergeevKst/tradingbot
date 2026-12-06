@@ -6,6 +6,8 @@ import { createJournalEvent, JOURNAL_EVENT } from '../state/journal.mjs';
 import { createClientOrderId, createIdempotencyKey } from '../reconciliation/idempotency.mjs';
 
 const RECONCILE_ATTEMPTS = 3;
+const MAX_EMERGENCY_ORDER_PAGES = 20;
+const WORKING_ORDER_STATUSES = new Set(['New', 'PartiallyFilled', 'Untriggered']);
 
 const DEFAULT_INSTRUMENT_SPEC = Object.freeze({ qtyStep: 0.001, minOrderQty: 0.001, tickSize: 0.1 });
 
@@ -162,6 +164,36 @@ export function createDemoExecutionAdapter(options) {
     return latest;
   }
 
+  /**
+   * Read the account-wide state used to prove an emergency flatten. A malformed
+   * or incomplete response is unknown exchange state, never evidence of FLAT.
+   */
+  async function emergencySnapshot() {
+    const account = await accountProvider();
+    if (!account || !Array.isArray(account.positions)) throw new Error('Demo emergency reconciliation received no positions array.');
+    const positions = [];
+    for (const raw of account.positions) {
+      const normalized = normalizeDemoPosition(raw);
+      if (normalized) positions.push(normalized);
+      else if (Number(raw?.size) > 0) throw new Error('Demo emergency reconciliation received an unparseable open position.');
+    }
+    if (typeof client.getOpenOrders !== 'function') throw new Error('Demo emergency reconciliation requires getOpenOrders capability.');
+    const workingOrders = [];
+    let cursor;
+    for (let page = 0; page < MAX_EMERGENCY_ORDER_PAGES; page += 1) {
+      const result = await client.getOpenOrders({ settleCoin: 'USDT', ...(cursor ? { cursor } : {}) });
+      if (!result || !Array.isArray(result.list)) throw new Error('Demo emergency reconciliation received no open-orders list.');
+      for (const order of result.list) {
+        if (!WORKING_ORDER_STATUSES.has(order?.orderStatus)) continue;
+        if (typeof order.symbol !== 'string' || !/^[A-Z0-9]{2,20}$/.test(order.symbol)) throw new Error('Demo emergency reconciliation received a working order without a valid symbol.');
+        workingOrders.push(order);
+      }
+      cursor = result.nextPageCursor;
+      if (!cursor) return { positions, workingOrders };
+    }
+    throw new Error('Demo emergency reconciliation exceeded the open-order page limit.');
+  }
+
   async function confirmedExit({ symbol, side, before, order, after }) {
     const orderStatus = await client.getOpenOrders({ symbol, orderId: order.orderId });
     const exchangeOrder = (orderStatus.list ?? []).find((item) => item.orderId === order.orderId) ?? null;
@@ -270,37 +302,45 @@ export function createDemoExecutionAdapter(options) {
     },
     /**
      * Emergency-only, reduce-only convergence used by the runtime kill switch.
-     * Demo-ops v1: with no explicit symbol it converges EVERY allowlisted or
-     * live-position symbol, including one displaced from the TOP-N universe;
-     * with a symbol it keeps the historical single-symbol behavior. FLAT is
-     * only true when every targeted symbol was exchange-confirmed flat.
+     * The no-symbol path discovers account-wide positions AND working orders,
+     * including symbols displaced from the current universe. It reports FLAT
+     * only after a fresh account-wide reconciliation proves both are absent.
      */
     async emergencyFlatten({ symbol } = {}) {
-      if (typeof client.cancelAllOrders !== 'function') {
-        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten requires cancelAllOrders capability.' };
+      if (typeof client.cancelAllOrders !== 'function' || typeof client.getOpenOrders !== 'function') {
+        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten requires order cancellation and account-wide order reconciliation capabilities.' };
       }
-      const liveSymbols = ((await accountProvider()).positions ?? [])
-        .map(normalizeDemoPosition)
-        .filter(Boolean)
-        .map((position) => position.symbol);
-      const targets = symbol !== undefined ? [symbol] : [...new Set([...(await allowedSymbols()), ...liveSymbols])];
+      let before;
+      try {
+        before = await emergencySnapshot();
+      } catch (error) {
+        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: `Demo emergency flatten refused because exchange state is unknown.${errorExchangeDetail(error)}` };
+      }
+      const discoveredSymbols = [...before.positions.map((item) => item.symbol), ...before.workingOrders.map((item) => item.symbol)];
+      const targets = symbol !== undefined ? [symbol] : [...new Set([...(await allowedSymbols()), ...discoveredSymbols])];
       const results = [];
       for (const target of targets) {
-        if (!(await isAllowedSymbol(target)) && !liveSymbols.includes(target)) {
-          results.push({ symbol: target, ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: 'Flatten target outside the executable whitelist.' });
-          continue;
+        try {
+          await client.cancelAllOrders({ symbol: target });
+          const current = await position(target);
+          if (current === null) { results.push({ symbol: target, ok: true, cancelled: true, position: null }); continue; }
+          const closed = await this.closePosition({ symbol: target, quantity: current.quantity, side: current.side, emergency: true });
+          if (!closed.ok) { results.push({ symbol: target, ...closed, cancelled: true }); continue; }
+          const flat = await position(target, (value) => value === null);
+          if (flat !== null) results.push({ symbol: target, ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten did not confirm FLAT position.', cancelled: true, position: flat });
+          else results.push({ symbol: target, ok: true, cancelled: true, closed, position: null });
+        } catch (error) {
+          results.push({ symbol: target, ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: `Demo emergency flatten target outcome is unknown and was not retried.${errorExchangeDetail(error)}` });
         }
-        await client.cancelAllOrders({ symbol: target });
-        const current = await position(target);
-        if (current === null) { results.push({ symbol: target, ok: true, cancelled: true, position: null }); continue; }
-        const closed = await this.closePosition({ symbol: target, quantity: current.quantity, side: current.side, emergency: true });
-        if (!closed.ok) { results.push({ symbol: target, ...closed, cancelled: true }); continue; }
-        const flat = await position(target, (value) => value === null);
-        if (flat !== null) results.push({ symbol: target, ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo emergency flatten did not confirm FLAT position.', cancelled: true, position: flat });
-        else results.push({ symbol: target, ok: true, cancelled: true, closed, position: null });
       }
-      const allOk = results.every((result) => result.ok === true);
-      return { ok: allOk, cancelled: true, results, position: null };
+      let after;
+      try {
+        after = await emergencySnapshot();
+      } catch (error) {
+        return { ok: false, cancelled: true, results, reasonCode: REASON_CODE.INTERNAL_ERROR, message: `Demo emergency flatten cannot prove FLAT because final exchange reconciliation is unknown.${errorExchangeDetail(error)}` };
+      }
+      const allOk = results.every((result) => result.ok === true) && after.positions.length === 0 && after.workingOrders.length === 0;
+      return { ok: allOk, cancelled: true, results, position: null, reconciliation: { openPositions: after.positions, workingOrders: after.workingOrders } };
     },
     async modifyPositionProtection({ symbol, stopLoss, takeProfit }) {
       if (!await isAllowedSymbol(symbol)) return { ok: false, reasonCode: REASON_CODE.UNSUPPORTED_MODE, message: 'Demo symbol whitelist refused.' };

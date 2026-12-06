@@ -162,3 +162,67 @@ test('DEMO whitelist: displaced open symbols remain serviceable until FLAT, then
   universe = ['ETHUSDT'];
   assert.equal((await adapter.openPosition({ proposal: { ...proposal, intentId: 'reopen-2' }, riskResult: { approved: true, estimatedQuantity: 1 } })).ok, true, 'reopened symbol follows the normal TOP-N entry path');
 });
+
+test('DEMO emergency flatten: discovers non-universe working orders and proves account-wide FLAT', async () => {
+  let positions = [
+    { symbol: 'BTCUSDT', size: '1', side: 'Buy', avgPrice: '100' },
+    { symbol: 'ETHUSDT', size: '1', side: 'Sell', avgPrice: '100' },
+  ];
+  let workingOrders = [{ symbol: 'SOLUSDT', orderStatus: 'New', orderId: 'resting-sol' }];
+  const client = mockClient();
+  client.getOpenOrders = async ({ orderId } = {}) => orderId
+    ? { list: [{ orderId, orderStatus: 'Filled', cumExecQty: '1', avgPrice: '100' }] }
+    : { list: workingOrders };
+  client.cancelAllOrders = async ({ symbol }) => { client.calls.push(['cancelAll', { symbol }]); workingOrders = workingOrders.filter((order) => order.symbol !== symbol); return {}; };
+  client.placeOrder = async (body) => { client.calls.push(['place', body]); positions = positions.filter((position) => position.symbol !== body.symbol); return { orderId: `close-${body.symbol}` }; };
+  const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider: async () => ({ positions }), journal: { record: async () => {} }, sleep: async () => {} });
+
+  const result = await adapter.emergencyFlatten();
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(client.calls.filter(([kind]) => kind === 'cancelAll').map(([, input]) => input.symbol).sort(), ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+  assert.deepEqual(client.calls.filter(([kind]) => kind === 'place').map(([, input]) => input.symbol).sort(), ['BTCUSDT', 'ETHUSDT']);
+  assert.deepEqual(result.reconciliation, { openPositions: [], workingOrders: [] });
+});
+
+test('DEMO emergency flatten: a target failure and remaining position never claim success or retry blindly', async () => {
+  let positions = [
+    { symbol: 'BTCUSDT', size: '1', side: 'Buy', avgPrice: '100' },
+    { symbol: 'ETHUSDT', size: '1', side: 'Buy', avgPrice: '100' },
+  ];
+  const client = mockClient();
+  client.getOpenOrders = async ({ orderId } = {}) => orderId ? { list: [{ orderId, orderStatus: 'Filled', cumExecQty: '1', avgPrice: '100' }] } : { list: [] };
+  client.cancelAllOrders = async ({ symbol }) => { client.calls.push(['cancelAll', { symbol }]); if (symbol === 'ETHUSDT') throw new Error('response lost'); return {}; };
+  client.placeOrder = async (body) => { client.calls.push(['place', body]); positions = positions.filter((position) => position.symbol !== body.symbol); return { orderId: 'close-btc' }; };
+  const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider: async () => ({ positions }), journal: { record: async () => {} }, sleep: async () => {} });
+
+  const result = await adapter.emergencyFlatten();
+
+  assert.equal(result.ok, false);
+  assert.equal(result.results.find((row) => row.symbol === 'ETHUSDT').ok, false);
+  assert.equal(client.calls.filter(([kind, input]) => kind === 'cancelAll' && input.symbol === 'ETHUSDT').length, 1, 'unknown cancel outcome must not be blindly retried');
+  assert.equal(client.calls.filter(([kind, input]) => kind === 'place' && input.symbol === 'ETHUSDT').length, 0);
+});
+
+test('DEMO emergency flatten: unknown initial or final exchange state fails closed without a false FLAT', async () => {
+  const preflightCalls = [];
+  const preflightAdapter = createDemoExecutionAdapter({
+    demo: true, client: { ...mockClient(), cancelAllOrders: async () => { preflightCalls.push('cancel'); }, getOpenOrders: async () => ({ list: [] }) },
+    accountProvider: async () => { throw new Error('VPN unavailable'); }, journal: { record: async () => {} }, sleep: async () => {},
+  });
+  const preflight = await preflightAdapter.emergencyFlatten();
+  assert.equal(preflight.ok, false);
+  assert.deepEqual(preflightCalls, [], 'unknown preflight must prevent every exchange write');
+
+  let accountReads = 0;
+  const client = mockClient();
+  client.getOpenOrders = async () => ({ list: [] });
+  const finalUnknownAdapter = createDemoExecutionAdapter({
+    demo: true, client,
+    accountProvider: async () => { accountReads += 1; if (accountReads >= 3) throw new Error('VPN lost after cancellation'); return { positions: [] }; },
+    journal: { record: async () => {} }, sleep: async () => {},
+  });
+  const finalUnknown = await finalUnknownAdapter.emergencyFlatten();
+  assert.equal(finalUnknown.ok, false);
+  assert.match(finalUnknown.message, /final exchange reconciliation is unknown/);
+});
