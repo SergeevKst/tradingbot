@@ -17,6 +17,6 @@ At `2026-12-08T04:56Z` the current Demo endpoint completed a real, minimal BTCUS
 4. Close fill `d0e877a6-ecac-44ef-857a-c8219fe03eab` confirmed `0.001` at `47233.1`.
 5. Final account-wide reconciliation returned zero open positions and zero working orders.
 
-Runtime journal: `.runtime/t_7400ecdf/demo-smoke-success-20261208T075647Z.jsonl` (ignored runtime artifact; hash recorded in the handoff).
+Runtime journal: `.runtime/t_7400ecdf/demo-smoke-success-20261208T075603Z.jsonl` (SHA-256 `5b1ace46f09249b8fb880b961870dd1ea0998b4b3005e4e2c49666bb203d367d`; ignored runtime artifact).
 
 This proves the exchange entry/protection/reduce/flat path. It does not claim the required open-position forced-child-termination/recovery sequence or Telegram runtime acceptance; those remain blocked pending deployment of the new PR head and independent review.
