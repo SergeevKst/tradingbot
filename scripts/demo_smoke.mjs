@@ -114,7 +114,7 @@ async function main() {
     if (!modified.ok) throw new Error(`Modified protection was not exchange-verified: ${modified.message}`);
     line('modified protection re-read', { requested: revisedProtection, exchange: { stopLoss: modified.position.stopLoss, takeProfit: modified.position.takeProfit } });
 
-    const partial = await session.reducePosition({ symbol: DEMO_SYMBOL, quantity: Number(openedPosition.size) / 2 });
+    const partial = await session.reducePosition({ symbol: DEMO_SYMBOL, quantity: openedPosition.quantity / 2 });
     if (!partial.ok) throw new Error(`Demo partial close was not confirmed: ${partial.message}`);
     line('partial close order id', partial.order.orderId);
     line('partial remaining size', String(partial.position?.size ?? '0'));
