@@ -271,19 +271,23 @@ export function createDemoExecutionAdapter(options) {
       }
       entryClaims.add(orderLinkId);
       const body = { symbol: proposal.symbol, side: proposal.side === 'LONG' ? 'Buy' : 'Sell', orderType: 'Market', qty: normalizedQuantity, timeInForce: 'IOC', positionIdx: 0, reduceOnly: false, orderLinkId, takeProfit: normalizedTakeProfit, stopLoss: normalizedStopLoss, tpslMode: 'Full', tpOrderType: 'Market', slOrderType: 'Market' };
+      const confirmedEntry = (exchangeOrder, confirmed, order, reconciled = false) => {
+        if (exchangeOrder && (!['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus) || Number(exchangeOrder.cumExecQty) <= 0 || Number(exchangeOrder.avgPrice) <= 0)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry fill was not confirmed by exchange quantity and average price.', order, orderLinkId, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+        if (!confirmed) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry outcome is ambiguous; exchange position was not confirmed and was not resent.', order, orderLinkId, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+        if (!matchesProtection(confirmed.stopLoss, normalizedStopLoss) || !matchesProtection(confirmed.takeProfit, normalizedTakeProfit)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry protection was not confirmed by exchange read-back.', order, orderLinkId, position: confirmed, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+        return { ok: true, order, orderLinkId, fill: exchangeOrder ? { averagePrice: Number(exchangeOrder.avgPrice), cumulativeExecutedQty: Number(exchangeOrder.cumExecQty) } : null, position: confirmed, ...(reconciled ? { reconciled: true } : {}), protection: { takeProfit: normalizedTakeProfit, stopLoss: normalizedStopLoss, exchangeSide: true }, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+      };
       try {
         const order = await client.placeOrder(body);
         const exchangeOrder = await findOrderByLinkId(proposal.symbol, orderLinkId);
-        if (exchangeOrder && (!['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus) || Number(exchangeOrder.cumExecQty) <= 0 || Number(exchangeOrder.avgPrice) <= 0)) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry fill was not confirmed by exchange quantity and average price.', order, orderLinkId, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
         const confirmed = await position(proposal.symbol);
-        if (!confirmed) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry outcome is ambiguous; exchange position was not confirmed and was not resent.', order, orderLinkId, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
-        if (exchangeOrder && (!matchesProtection(confirmed.stopLoss, normalizedStopLoss) || !matchesProtection(confirmed.takeProfit, normalizedTakeProfit))) return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: 'Demo entry protection was not confirmed by exchange read-back.', order, orderLinkId, position: confirmed, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
-        return { ok: true, order, orderLinkId, fill: exchangeOrder ? { averagePrice: Number(exchangeOrder.avgPrice), cumulativeExecutedQty: Number(exchangeOrder.cumExecQty) } : null, position: confirmed, protection: { takeProfit: normalizedTakeProfit, stopLoss: normalizedStopLoss, exchangeSide: true }, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+        return confirmedEntry(exchangeOrder, confirmed, order);
       } catch (error) {
         const exchangeOrder = await findOrderByLinkId(proposal.symbol, orderLinkId).catch(() => null);
         const confirmed = await position(proposal.symbol).catch(() => null);
-        if (confirmed && exchangeOrder && ['Filled', 'PartiallyFilled'].includes(exchangeOrder.orderStatus) && Number(exchangeOrder.cumExecQty) > 0 && Number(exchangeOrder.avgPrice) > 0) return { ok: true, order: exchangeOrder, orderLinkId, fill: { averagePrice: Number(exchangeOrder.avgPrice), cumulativeExecutedQty: Number(exchangeOrder.cumExecQty) }, position: confirmed, reconciled: true, protection: { takeProfit: normalizedTakeProfit, stopLoss: normalizedStopLoss, exchangeSide: true }, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
-        return { ok: false, reasonCode: REASON_CODE.INTERNAL_ERROR, message: `Demo entry outcome is unknown; reconciled by orderLinkId and was not resent.${errorExchangeDetail(error)}`, orderLinkId, normalized: { qty: normalizedQuantity, stopLoss: normalizedStopLoss, takeProfit: normalizedTakeProfit, instrument: spec } };
+        const result = confirmedEntry(exchangeOrder, confirmed, exchangeOrder, true);
+        if (result.ok) return result;
+        return { ...result, message: `Demo entry outcome is unknown; reconciled by orderLinkId and was not resent.${errorExchangeDetail(error)}` };
       }
     },
     async reducePosition({ symbol, quantity, side, emergency = false }) {

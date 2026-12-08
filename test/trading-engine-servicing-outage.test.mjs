@@ -50,3 +50,32 @@ test('ENGINE servicing: scan and model outage still enforce open-position protec
   assert.deepEqual(protection, [{ symbol: 'BTCUSDT', stopLoss: 100 }]);
   assert.ok(events.some((event) => event.eventType === JOURNAL_EVENT.TRADE_PLAN_ACTION && event.reason === 'MOVE_STOP'));
 });
+
+test('ENGINE servicing: an onMarketUpdate exchange exception is isolated, blocks entry, and preserves protection', async () => {
+  const events = [];
+  const position = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLoss: 99, takeProfit: 104, quantity: 1 };
+  const protection = [];
+  let submissions = 0;
+  const snapshot = { symbol: 'BTCUSDT', timestamp: new Date(NOW).toISOString(), markPrice: 101.2, lastPrice: 101.2 };
+  const session = {
+    journal: { record: async (event) => events.push(event), read: async () => ({ events, skippedTail: false }) },
+    getOpenPositions: async () => [position], getPosition: async () => position,
+    onMarketUpdate: async () => { throw new Error('private exchange state unavailable'); },
+    killSwitchState: () => ({ engaged: false }),
+    modifyPositionProtection: async (input) => { protection.push(input); return { ok: true }; },
+    submit: async () => { submissions += 1; return { executed: true }; },
+  };
+  const engine = createTradingEngine({
+    session, marketData: { getSnapshots: async () => [snapshot], getSnapshot: async () => snapshot },
+    trader: { decide: async () => { throw new Error('entry analysis must not run'); } }, now: () => NOW, fees: { entryRate: 0, exitRate: 0 },
+  });
+
+  await engine.recover();
+  const result = await engine.cycle();
+
+  assert.equal(result.status, 'EXCHANGE_STATE_UNKNOWN');
+  assert.equal(result.protectionOnly, true);
+  assert.equal(submissions, 0);
+  assert.deepEqual(protection, [], 'the adapter exception does not alter existing exchange-side protection');
+  assert.ok(events.some((event) => event.eventType === JOURNAL_EVENT.RUNTIME_ERROR && event.reason === 'EXCHANGE_STATE_UNKNOWN' && event.metadata.stage === 'on_market_update'));
+});

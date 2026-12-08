@@ -45,7 +45,7 @@ test('DEMO position normalization maps Bybit rows into TradingEngine fields', ()
 });
 
 test('DEMO adapter attaches exchange-side SL/TP and rejects budget/live-like inputs', async () => {
-  const calls = []; let positions = []; const client = { demo: true, baseUrl: DEMO_REST_BASE_URL, placeOrder: async (body) => { calls.push(body); positions = [{ symbol: body.symbol, size: body.qty, side: body.side, avgPrice: '100' }]; return { orderId: 'd-1' }; }, setTradingStop: async () => ({}) };
+  const calls = []; let positions = []; const client = { demo: true, baseUrl: DEMO_REST_BASE_URL, placeOrder: async (body) => { calls.push(body); positions = [{ symbol: body.symbol, size: body.qty, side: body.side, avgPrice: '100', stopLoss: body.stopLoss, takeProfit: body.takeProfit }]; return { orderId: 'd-1' }; }, setTradingStop: async () => ({}) };
   const accountProvider = async () => ({ positions }); const adapter = createDemoExecutionAdapter({ demo: true, client, accountProvider, journal: { record: async () => {} } });
   const proposal = { symbol: 'BTCUSDT', side: 'LONG', entryPrice: 100, stopLossPrice: 90, takeProfitPrice: 120 }; const riskResult = { approved: true, estimatedQuantity: 2 };
   const result = await adapter.openPosition({ proposal, riskResult }); assert.equal(result.ok, true); assert.equal(calls[0].stopLoss, '90'); assert.equal(calls[0].takeProfit, '120'); assert.equal(calls[0].tpslMode, 'Full');
@@ -71,7 +71,7 @@ test('DEMO mock lifecycle: open → protect → modify → partial → full → 
     async placeOrder(body) {
       calls.push({ kind: 'order', body });
       order += 1;
-      if (!body.reduceOnly) position = { symbol: body.symbol, size: body.qty, side: body.side, avgPrice: '100' };
+      if (!body.reduceOnly) position = { symbol: body.symbol, size: body.qty, side: body.side, avgPrice: '100', stopLoss: body.stopLoss, takeProfit: body.takeProfit };
       else if (position) {
         const remaining = Number(position.size) - Number(body.qty);
         position = remaining > 0 ? { ...position, size: String(remaining) } : null;

@@ -583,6 +583,9 @@ test('SECURITY: the module inventory is exactly what Stage 2 intends', () => {
     // files and the read-only status assembly.
     'src/ai/market-gate.mjs',
     'src/ops/control.mjs',
+    // Supervisor-only heartbeat freshness predicate. It has no order, session,
+    // credentials, network, or AI imports.
+    'src/ops/demo-watchdog.mjs',
     'src/ai/scripted-trader.mjs',
     'src/ai/trade-plan.mjs',
     'src/ai/trader-contract.mjs',

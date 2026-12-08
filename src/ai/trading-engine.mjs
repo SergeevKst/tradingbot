@@ -429,7 +429,18 @@ export function createTradingEngine(options) {
     // would let an incomplete market cycle change the selection/context.
     if (scanStatus) return { status: scanStatus, events: await protectPositions(positions), protectionOnly: true };
     const marketOutcomes = [];
-    for (const snapshot of usable) marketOutcomes.push([snapshot, await session.onMarketUpdate(snapshot)]);
+    for (const snapshot of usable) {
+      try {
+        marketOutcomes.push([snapshot, await session.onMarketUpdate(snapshot)]);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger.warn('exchange market-update state unavailable; entries blocked pending reconciliation', { symbol: snapshot.symbol, error: message });
+        await record(JOURNAL_EVENT.RUNTIME_ERROR, snapshot.symbol, 'EXCHANGE_STATE_UNKNOWN', {
+          stage: 'on_market_update', retryable: true, message,
+        }).catch((journalError) => logger.error('failed to persist market-update failure', { error: journalError instanceof Error ? journalError.message : String(journalError) }));
+        return { status: 'EXCHANGE_STATE_UNKNOWN', events: await protectPositions(positions), protectionOnly: true, entry: { status: 'EXCHANGE_STATE_UNKNOWN' } };
+      }
+    }
     // Reconcile again after market updates. This read must have the same
     // fail-closed behavior as the initial admission check: a mid-cycle VPN/API
     // failure may not escape the loop or trigger an entry using stale state.

@@ -4,7 +4,7 @@ import fs, { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { acquireLock, createDemoCostModel, createDemoKillSwitchRefresh, createDemoTrader, createUnavailableDemoTrader, installDemoLoopSignalHandlers } from '../scripts/demo_loop.mjs';
+import { acquireLock, createDemoCostModel, createDemoKillSwitchRefresh, createDemoTrader, createUnavailableDemoTrader, installDemoLoopSignalHandlers, recoverStaleLock } from '../scripts/demo_loop.mjs';
 import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
 import { topUniverse } from './fixtures/trader-context-snapshot.mjs';
@@ -101,6 +101,23 @@ test('DEMO loop lock never reclaims an existing owner, including concurrent stal
   const release = await acquireLock(freshLock, { pid: 45678, token: 'owner-token' });
   assert.equal(await fs.readFile(freshLock, 'utf8'), JSON.stringify({ pid: 45678, token: 'owner-token' }));
   await release();
+  await fs.rm(directory, { recursive: true, force: true });
+});
+
+test('DEMO loop stale-lock recovery archives only a proven dead owner and never removes a live owner', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'demo-loop-recovery-'));
+  const lockFile = path.join(directory, 'loop.lock');
+  await fs.writeFile(lockFile, JSON.stringify({ pid: 12345, token: 'killed-child' }), 'utf8');
+  const recovered = await recoverStaleLock(lockFile, { isProcessLive: async () => false, now: () => '2026-12-08T08:00:00.000Z', token: 'recovery-proof' });
+  assert.equal(recovered.recovered, true);
+  assert.equal(await fs.readFile(recovered.archive, 'utf8'), JSON.stringify({ pid: 12345, token: 'killed-child' }));
+  const release = await acquireLock(lockFile, { pid: 45678, token: 'new-child' });
+  await release();
+
+  await fs.writeFile(lockFile, JSON.stringify({ pid: 99999, token: 'live-owner' }), 'utf8');
+  const live = await recoverStaleLock(lockFile, { isProcessLive: async () => true });
+  assert.deepEqual(live, { recovered: false, reason: 'LIVE_OWNER', owner: { pid: 99999 } });
+  assert.equal(await fs.readFile(lockFile, 'utf8'), JSON.stringify({ pid: 99999, token: 'live-owner' }));
   await fs.rm(directory, { recursive: true, force: true });
 });
 

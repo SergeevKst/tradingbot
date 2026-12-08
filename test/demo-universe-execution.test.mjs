@@ -39,7 +39,7 @@ test('DEMO whitelist: default refuses every non-BTCUSDT entry exactly as before'
 test('DEMO whitelist: an allowlist provider widens entries AND protection paths', async () => {
   let positions = [];
   const client = mockClient();
-  client.placeOrder = async (body) => { client.calls.push(['place', body]); positions = [{ symbol: body.symbol, size: body.qty, side: body.side, avgPrice: '100' }]; return { orderId: 'w-1' }; };
+  client.placeOrder = async (body) => { client.calls.push(['place', body]); positions = [{ symbol: body.symbol, size: body.qty, side: body.side, avgPrice: '100', stopLoss: body.stopLoss, takeProfit: body.takeProfit }]; return { orderId: 'w-1' }; };
   const adapter = createDemoExecutionAdapter({
     demo: true, client,
     accountProvider: async () => ({ positions }),

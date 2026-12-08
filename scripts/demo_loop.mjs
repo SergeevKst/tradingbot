@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** DEMO-only continuous Trader composition. It never falls back to another host. */
-import { access, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { access, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -150,13 +150,59 @@ async function bounded(step, operation) {
  * existing lock is fail-closed: an operator must inspect and remove an orphan
  * explicitly rather than risking duplicate DEMO orders.
  */
-export async function acquireLock(file, { pid = process.pid, token = randomUUID() } = {}) {
+async function lockOwnerIsLive(owner, isProcessLive) {
+  return Number.isSafeInteger(owner?.pid) && owner.pid > 0 && await isProcessLive(owner.pid);
+}
+
+/**
+ * Take over only an orphaned lock while a second exclusive recovery guard keeps
+ * normal executors out of the brief archive/create window.  The original lock
+ * is renamed, never deleted, so recovery remains auditable.
+ */
+export async function recoverStaleLock(file, { isProcessLive = async (pid) => {
+  try { process.kill(pid, 0); return true; } catch (error) { if (error?.code === 'ESRCH') return false; if (error?.code === 'EPERM') return true; throw error; }
+}, now = () => new Date().toISOString(), token = randomUUID() } = {}) {
+  const recoveryFile = `${file}.recovery`;
+  let recovery;
+  try {
+    recovery = await open(recoveryFile, 'wx');
+  } catch (error) {
+    if (error?.code === 'EEXIST') return { recovered: false, reason: 'RECOVERY_IN_PROGRESS' };
+    throw error;
+  }
+  try {
+    const raw = await readFile(file, 'utf8').catch((error) => error?.code === 'ENOENT' ? null : Promise.reject(error));
+    if (raw === null) return { recovered: false, reason: 'LOCK_GONE' };
+    let owner;
+    try { owner = JSON.parse(raw); } catch { return { recovered: false, reason: 'LOCK_OWNER_UNPARSEABLE' }; }
+    if (await lockOwnerIsLive(owner, isProcessLive)) return { recovered: false, reason: 'LIVE_OWNER', owner: { pid: owner.pid } };
+    const archive = `${file}.stale-${owner.pid}-${now().replace(/[:.]/g, '-')}-${token}`;
+    await rename(file, archive);
+    return { recovered: true, archive, owner: { pid: owner.pid } };
+  } finally {
+    await recovery.close();
+    await rm(recoveryFile, { force: true });
+  }
+}
+
+export async function acquireLock(file, { pid = process.pid, token = randomUUID(), recoverStale = false, isProcessLive, onRecovery } = {}) {
   await mkdir(dirname(file), { recursive: true });
   let handle;
   try {
+    await access(`${file}.recovery`, constants.F_OK).then(() => { throw new Error(`DEMO loop lock recovery is in progress at ${file}; refusing concurrent execution.`); }).catch((error) => {
+      if (error?.code !== 'ENOENT') throw error;
+    });
     handle = await open(file, 'wx');
   } catch (error) {
     if (error?.code === 'EEXIST') {
+      if (recoverStale) {
+        const recovery = await recoverStaleLock(file, { isProcessLive });
+        if (recovery.recovered) {
+          await onRecovery?.(recovery);
+          return acquireLock(file, { pid, token, recoverStale: false, isProcessLive, onRecovery });
+        }
+        throw new Error(`DEMO loop lock exists at ${file}; stale recovery refused: ${recovery.reason}.`);
+      }
       throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution (automatic stale-lock takeover is disabled).`);
     }
     throw error;
@@ -179,7 +225,18 @@ export async function runDemoLoop(dependencies = {}) {
   const trace = (step, fields = {}) => logger.info('demo iteration trace', { timestamp: new Date().toISOString(), step, ...fields });
   const stateFile = `${config.paper.stateFile}.demo`;
   const journalFile = `${config.paper.journalFile}.demo`;
-  const releaseLock = await (dependencies.acquireLock ?? acquireLock)(`${stateFile}.lock`);
+  const journal = createJournal({ filePath: journalFile });
+  const releaseLock = await (dependencies.acquireLock ?? acquireLock)(`${stateFile}.lock`, {
+    recoverStale: true,
+    onRecovery: async (recovery) => {
+      await journal.record(createJournalEvent({
+        eventType: JOURNAL_EVENT.RUNTIME_ERROR,
+        reason: 'STALE_LOCK_RECOVERED',
+        metadata: { staleLockArchive: recovery.archive, staleOwnerPid: recovery.owner?.pid ?? null },
+      }));
+      logger.warn('recovered stale DEMO loop lock', { archive: recovery.archive, staleOwnerPid: recovery.owner?.pid ?? null });
+    },
+  });
   const startedAt = new Date().toISOString();
   try {
     const client = dependencies.client ?? createBybitDemoRestClient({ demo: true, baseUrl: config.bybitBaseUrl, apiKey: credentials['apiKey'], apiSecret: credentials['apiSecret'], category: 'linear' });
@@ -195,7 +252,7 @@ export async function runDemoLoop(dependencies = {}) {
     const workingOrders = (orders.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus));
     if (workingOrders.length > 0) throw new Error('DEMO startup reconciliation found working orders; refusing a new entry until they are reconciled.');
     logger.info('demo startup reconciled', { host: client.baseUrl, openPositions: openPositions.length, workingOrders: workingOrders.length });
-    const journal = createJournal({ filePath: journalFile });
+
     const killSwitch = dependencies.killSwitch ?? createKillSwitch();
     // Goal 1: the file-backed ops control (pause marker, heartbeat, kill wrap).
     const opsControl = dependencies.opsControl ?? createOpsControl({
