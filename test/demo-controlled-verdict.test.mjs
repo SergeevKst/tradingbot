@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import fs, { readFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
-import { createDemoCostModel, createDemoKillSwitchRefresh, createDemoTrader } from '../scripts/demo_loop.mjs';
+import { acquireLock, createDemoCostModel, createDemoKillSwitchRefresh, createDemoTrader, createUnavailableDemoTrader, installDemoLoopSignalHandlers } from '../scripts/demo_loop.mjs';
 import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
 import { topUniverse } from './fixtures/trader-context-snapshot.mjs';
@@ -73,6 +75,48 @@ test('DEMO cost model: partial configuration is unavailable and all explicit ass
     slippageBps: 1,
     source: 'PAPER_TAKER_FEE_RATE, PAPER_EXIT_FEE_RATE, PAPER_SLIPPAGE_BPS (explicit Demo assumptions)',
   });
+});
+
+test('DEMO unavailable trader makes a zero-spend non-decision', async () => {
+  const trader = createUnavailableDemoTrader('AI_QUOTA_EXHAUSTED');
+  const result = await trader.decide({ context: {} });
+  assert.deepEqual(result, {
+    ok: false,
+    status: 'AI_QUOTA_EXHAUSTED',
+    telemetry: { cost: { estimated: false, spent: false, input: 0, output: 0, unit: 'tokens' } },
+  });
+});
+
+test('DEMO loop lock never reclaims an existing owner, including concurrent stale-lock reclaimers', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'demo-loop-lock-'));
+  const lockFile = path.join(directory, 'loop.lock');
+  await fs.writeFile(lockFile, '12345', 'utf8');
+  const attempts = await Promise.allSettled([
+    acquireLock(lockFile, { pid: 45678, token: 'reclaimer-a' }),
+    acquireLock(lockFile, { pid: 45679, token: 'reclaimer-b' }),
+  ]);
+  assert.deepEqual(attempts.map((attempt) => attempt.status), ['rejected', 'rejected']);
+  assert.equal(await fs.readFile(lockFile, 'utf8'), '12345');
+  const freshLock = path.join(directory, 'fresh.lock');
+  const release = await acquireLock(freshLock, { pid: 45678, token: 'owner-token' });
+  assert.equal(await fs.readFile(freshLock, 'utf8'), JSON.stringify({ pid: 45678, token: 'owner-token' }));
+  await release();
+  await fs.rm(directory, { recursive: true, force: true });
+});
+
+test('DEMO loop signal handler stops the engine once and unregisters cleanly', () => {
+  const listeners = new Map();
+  const processRef = {
+    once(signal, listener) { listeners.set(signal, listener); },
+    off(signal, listener) { if (listeners.get(signal) === listener) listeners.delete(signal); },
+  };
+  let stops = 0;
+  const remove = installDemoLoopSignalHandlers({ engine: { stop() { stops += 1; } }, processRef });
+  listeners.get('SIGTERM')();
+  listeners.get('SIGINT')();
+  assert.equal(stops, 1, 'duplicate shutdown signals cannot race the engine shutdown');
+  remove();
+  assert.equal(listeners.size, 0, 'the completed loop leaves no process-global listeners behind');
 });
 
 test('DEMO CONTROLLED VERDICT: a bounded unavailable window closes and the next ENTER is serviced', async () => {

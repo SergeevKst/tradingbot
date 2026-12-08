@@ -4,6 +4,7 @@ import { access, mkdir, open, readFile, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { randomUUID } from 'node:crypto';
 import { loadConfig } from '../src/config/env.mjs';
 import { loadDemoCredentials, DEMO_SYMBOL } from '../src/config/demo.mjs';
 import { createBybitDemoRestClient } from '../src/demo/rest-client.mjs';
@@ -58,6 +59,24 @@ export async function createDemoTrader({ config, providerConfig, transport, jour
   return { trader: createControlledDemoTrader(artifact, journal), name: 'controlled-demo-verdict' };
 }
 
+/**
+ * Preserve deterministic reconciliation and exchange-side protection when the
+ * optional model is disabled or temporarily unavailable.  This has no order
+ * surface: it is intentionally a non-decision that the engine retries on its
+ * normal cadence once provider access returns.
+ */
+export function createUnavailableDemoTrader(reason = 'AI_UNAVAILABLE') {
+  return Object.freeze({
+    async decide() {
+      return {
+        ok: false,
+        status: reason,
+        telemetry: { cost: { estimated: false, spent: false, input: 0, output: 0, unit: 'tokens' } },
+      };
+    },
+  });
+}
+
 /** Bind the standard DEMO loop to its explicit file-backed emergency control. */
 export function createDemoKillSwitchRefresh({ session, killSwitchFile, exists = async (file) => {
   try { await access(file, constants.F_OK); return true; } catch (error) { if (error?.code === 'ENOENT') return false; throw error; }
@@ -68,6 +87,28 @@ export function createDemoKillSwitchRefresh({ session, killSwitchFile, exists = 
     if (armed && !state.engaged) return session.engageKillSwitch('KILL_SWITCH_FILE');
     if (!armed && state.engaged && state.reason === 'KILL_SWITCH_FILE') return session.disengageKillSwitch();
     return state;
+  };
+}
+
+/**
+ * Let an operator-initiated graceful stop unwind `runDemoLoop` so its `finally`
+ * releases the single-loop lock. Without this bridge, Node's default SIGTERM
+ * exit leaves the lock behind and the supervisor correctly refuses every
+ * replacement child as a possible concurrent trader.
+ */
+export function installDemoLoopSignalHandlers({ engine, processRef = process }) {
+  if (!engine || typeof engine.stop !== 'function') throw new TypeError('demo loop signal handlers require an engine with stop()');
+  let stopping = false;
+  const requestStop = () => {
+    if (stopping) return;
+    stopping = true;
+    engine.stop();
+  };
+  processRef.once('SIGTERM', requestStop);
+  processRef.once('SIGINT', requestStop);
+  return () => {
+    processRef.off('SIGTERM', requestStop);
+    processRef.off('SIGINT', requestStop);
   };
 }
 
@@ -100,16 +141,34 @@ async function bounded(step, operation) {
   }
 }
 
-async function acquireLock(file) {
+/**
+ * Acquire the DEMO single-loop guard without stale-lock takeover.
+ *
+ * Node has no portable compare-and-swap or advisory-file-lock primitive. An
+ * unlink/recreate "reclaim" lets competing supervisors erase a newly created
+ * lock after both observed one stale PID, creating two loops. Refusing every
+ * existing lock is fail-closed: an operator must inspect and remove an orphan
+ * explicitly rather than risking duplicate DEMO orders.
+ */
+export async function acquireLock(file, { pid = process.pid, token = randomUUID() } = {}) {
   await mkdir(dirname(file), { recursive: true });
+  let handle;
   try {
-    const handle = await open(file, 'wx');
-    await handle.writeFile(String(process.pid));
-    return async () => { await handle.close(); await rm(file, { force: true }); };
+    handle = await open(file, 'wx');
   } catch (error) {
-    if (error?.code === 'EEXIST') throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution.`);
+    if (error?.code === 'EEXIST') {
+      throw new Error(`DEMO loop lock exists at ${file}; refusing concurrent execution (automatic stale-lock takeover is disabled).`);
+    }
     throw error;
   }
+  const owner = JSON.stringify({ pid, token });
+  await handle.writeFile(owner, 'utf8');
+  return async () => {
+    await handle.close();
+    // Do not erase a lock that explicit operator recovery may have replaced.
+    const current = await readFile(file, 'utf8').catch((error) => error?.code === 'ENOENT' ? null : Promise.reject(error));
+    if (current === owner) await rm(file, { force: true });
+  };
 }
 
 export async function runDemoLoop(dependencies = {}) {
@@ -163,16 +222,17 @@ export async function runDemoLoop(dependencies = {}) {
     }), riskConfig: config.risk, journal, stateFile, killSwitch });
     const refreshKillSwitch = createDemoKillSwitchRefresh({ session, killSwitchFile: config.engine.killSwitchFile, exists: dependencies.exists });
     const providerConfig = (dependencies.loadTraderProviderConfig ?? loadTraderProviderConfig)();
-    if (!providerConfig.enabled) throw new Error('demo:loop requires AI_TRADER_ENABLED=true; refusing a disabled Trader.');
-    const traderSource = await createDemoTrader({
-      config,
-      providerConfig,
-      transport: (dependencies.createCodexCliTransport ?? createCodexCliTransport)({ command: providerConfig.command, timeoutMs: providerConfig.timeoutMs, maxCallsPerHour: providerConfig.maxCallsPerHour, env: providerConfig.childEnv, logger }),
-      journal: session.journal,
-      logger,
-      readArtifact: dependencies.readArtifact ?? readFile,
-      createCodexTrader: dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig,
-    });
+    const traderSource = providerConfig.enabled
+      ? await createDemoTrader({
+        config,
+        providerConfig,
+        transport: (dependencies.createCodexCliTransport ?? createCodexCliTransport)({ command: providerConfig.command, timeoutMs: providerConfig.timeoutMs, maxCallsPerHour: providerConfig.maxCallsPerHour, env: providerConfig.childEnv, logger }),
+        journal: session.journal,
+        logger,
+        readArtifact: dependencies.readArtifact ?? readFile,
+        createCodexTrader: dependencies.createTraderDecisionServiceFromConfig ?? createTraderDecisionServiceFromConfig,
+      })
+      : { trader: createUnavailableDemoTrader('AI_DISABLED'), name: 'ai-unavailable' };
     const trader = traderSource.trader;
     const publicAdapter = dependencies.publicAdapter ?? createRestMarketDataAdapter({ baseUrl: config.bybitBaseUrl, category: 'linear', timeoutMs: config.paper.market.requestTimeoutMs });
     // Goal 2: the TOP-10 scan replaces the BTCUSDT-only snapshot path. The
@@ -266,9 +326,14 @@ export async function runDemoLoop(dependencies = {}) {
         });
       },
     });
-    await engine.recover();
-    logger.info('demo loop started', { host: client.baseUrl, topN: config.engine.topN, trader: traderSource.name, purpose: config.engine.callPurpose, gate: gate !== null, virtualEquityUsd: 300 });
-    await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });
+    const removeSignalHandlers = installDemoLoopSignalHandlers({ engine });
+    try {
+      await engine.recover();
+      logger.info('demo loop started', { host: client.baseUrl, topN: config.engine.topN, trader: traderSource.name, purpose: config.engine.callPurpose, gate: gate !== null, virtualEquityUsd: 300 });
+      await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });
+    } finally {
+      removeSignalHandlers();
+    }
     return engine;
   } finally {
     await releaseLock();

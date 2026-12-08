@@ -2521,6 +2521,6 @@ async function main() {
 // helpers (e.g. contextForIdea) without spawning the bot.
 const isEntryPoint = resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1] ?? '');
 if (isEntryPoint) {
-  main();
+  throw new Error('Legacy Telegram execution is disabled. Start scripts/demo_telegram_ops.mjs for the DEMO-only operations interface.');
 }
 

@@ -150,7 +150,8 @@ test('S-5: buildScoutPrompt strips instrument from symbols in user payload', () 
     btc: { bias: 'up' },
   });
   const prompt = buildScoutPrompt(ctx);
-  const parsed = JSON.parse(prompt.user);
+  const [, parsedRaw] = prompt.user.split('\n\nMARKET:\n');
+  const parsed = JSON.parse(parsedRaw);
   assert.ok(Array.isArray(parsed.symbols));
   assert.equal(parsed.symbols[0].symbol, 'BTCUSDT');
   assert.equal('instrument' in parsed.symbols[0], false);

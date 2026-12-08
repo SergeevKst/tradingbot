@@ -11,6 +11,7 @@ import { createJournal } from '../src/state/journal.mjs';
 const QUANTITY = 0.002;
 const POLL_ATTEMPTS = 10;
 const POLL_DELAY_MS = 500;
+const DEMO_SCOPE = Object.freeze({ settleCoin: 'USDT' });
 
 function line(label, value) {
   console.log(`${label}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
@@ -23,8 +24,8 @@ function openPosition(result) {
 function protectionFor(position) {
   const price = Number(position.avgPrice ?? position.markPrice);
   if (!Number.isFinite(price) || price <= 0) throw new Error('Demo position has no usable average price for protection.');
-  if (position.side === 'Buy') return { stopLoss: (price * 0.99).toFixed(1), takeProfit: (price * 1.01).toFixed(1) };
-  if (position.side === 'Sell') return { stopLoss: (price * 1.01).toFixed(1), takeProfit: (price * 0.99).toFixed(1) };
+  if (position.side === 'Buy' || position.side === 'LONG') return { stopLoss: (price * 0.99).toFixed(1), takeProfit: (price * 1.01).toFixed(1) };
+  if (position.side === 'Sell' || position.side === 'SHORT') return { stopLoss: (price * 1.01).toFixed(1), takeProfit: (price * 0.99).toFixed(1) };
   throw new Error('Demo position has an unknown side.');
 }
 
@@ -82,7 +83,11 @@ async function main() {
   try {
     line('host', client.baseUrl);
     await client.getServerTime();
-    if (openPosition(await client.getPositions({ symbol: DEMO_SYMBOL }))) throw new Error(`Refusing smoke run: ${DEMO_SYMBOL} already has an open Demo position.`);
+    const [positions, orders] = await Promise.all([client.getPositions(DEMO_SCOPE), client.getOpenOrders(DEMO_SCOPE)]);
+    const openPositions = (positions.list ?? []).filter((position) => Number(position.size) > 0);
+    const workingOrders = (orders.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus));
+    line('startup reconciliation', { openPositions: openPositions.length, workingOrders: workingOrders.length });
+    if (openPositions.length > 0 || workingOrders.length > 0) throw new Error('Refusing smoke run: Demo account is not FLAT with zero working orders.');
     const entryPrice = await referencePrice();
     const proposal = { symbol: DEMO_SYMBOL, side: 'LONG', entryPrice, stopLossPrice: Number((entryPrice * 0.99).toFixed(1)), takeProfitPrice: Number((entryPrice * 1.01).toFixed(1)) };
 
@@ -102,7 +107,7 @@ async function main() {
     if (!protectedResult.ok) throw new Error(`Initial protection was not exchange-verified: ${protectedResult.message}`);
     line('protection re-read', { requested: protection, exchange: { stopLoss: protectedResult.position.stopLoss, takeProfit: protectedResult.position.takeProfit } });
 
-    const revisedProtection = openedPosition.side === 'Buy'
+    const revisedProtection = openedPosition.side === 'Buy' || openedPosition.side === 'LONG'
       ? { stopLoss: (Number(protection.stopLoss) * 1.001).toFixed(1), takeProfit: (Number(protection.takeProfit) * 0.999).toFixed(1) }
       : { stopLoss: (Number(protection.stopLoss) * 0.999).toFixed(1), takeProfit: (Number(protection.takeProfit) * 1.001).toFixed(1) };
     const modified = await session.modifyPositionProtection({ symbol: DEMO_SYMBOL, ...revisedProtection });
@@ -118,7 +123,11 @@ async function main() {
     if (!closed.ok) throw new Error(`Demo full close was not confirmed: ${closed.message}`);
     line('full close order id', closed.order.orderId);
     if (!(await waitForFlat(session))) throw new Error('Demo full close did not reach FLAT state within the reconciliation window.');
-    line('flat confirmation', 'verified');
+    const [finalPositions, finalOrders] = await Promise.all([client.getPositions(DEMO_SCOPE), client.getOpenOrders(DEMO_SCOPE)]);
+    const remainingPositions = (finalPositions.list ?? []).filter((position) => Number(position.size) > 0);
+    const remainingOrders = (finalOrders.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus));
+    if (remainingPositions.length > 0 || remainingOrders.length > 0) throw new Error('Demo smoke close did not restore account-wide FLAT/zero-working-order state.');
+    line('flat confirmation', { openPositions: remainingPositions.length, workingOrders: remainingOrders.length });
     printJournalEvents((await journal.read()).events);
     line('result', 'Adapter-driven Demo entry, exchange-verified protection modify, journaled partial/full fills, and FLAT confirmation succeeded.');
   } catch (error) {

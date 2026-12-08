@@ -81,6 +81,24 @@ test('DEMO kill switch: engage cancels resting orders, flattens, and remains arm
   assert.equal(session.killSwitchState().engaged, false);
 });
 
+test('DEMO kill switch: delegates account-wide flatten without pinning BTCUSDT', async () => {
+  let flattenInput = 'not-called';
+  const adapter = {
+    kind: () => 'DEMO', canPlaceRealOrders: false,
+    openPosition: async () => ({ ok: false }), getAccountState: async () => ({}),
+    getPosition: async () => null, getOpenPositions: async () => [],
+    modifyPositionProtection: async () => ({ ok: true }), onMarketUpdate: async () => ({ closed: [], updated: 0 }),
+    closePosition: async () => ({ ok: true }),
+    emergencyFlatten: async (input) => { flattenInput = input; return { ok: true, reconciliation: { openPositions: [], workingOrders: [] } }; },
+  };
+  const session = await createDemoSession({ adapter, journal: { record: async () => {}, read: async () => ({ events: [] }) }, riskConfig: DEFAULT_RISK_LIMITS });
+
+  const result = await session.engageKillSwitch('MULTI_SYMBOL_TEST');
+
+  assert.equal(result.flattened, true);
+  assert.equal(flattenInput, undefined, 'a kill must allow the adapter to discover every live symbol, not just BTCUSDT');
+});
+
 test('DEMO adapter emergency flatten cancels first and proves the exchange position is FLAT', async () => {
   let rawPosition = position();
   const calls = [];
