@@ -4,7 +4,7 @@ import fs, { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { acquireLock, createDemoCostModel, createDemoKillSwitchRefresh, createDemoTrader, createUnavailableDemoTrader } from '../scripts/demo_loop.mjs';
+import { acquireLock, createDemoCostModel, createDemoKillSwitchRefresh, createDemoTrader, createUnavailableDemoTrader, installDemoLoopSignalHandlers } from '../scripts/demo_loop.mjs';
 import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
 import { topUniverse } from './fixtures/trader-context-snapshot.mjs';
@@ -102,6 +102,21 @@ test('DEMO loop lock never reclaims an existing owner, including concurrent stal
   assert.equal(await fs.readFile(freshLock, 'utf8'), JSON.stringify({ pid: 45678, token: 'owner-token' }));
   await release();
   await fs.rm(directory, { recursive: true, force: true });
+});
+
+test('DEMO loop signal handler stops the engine once and unregisters cleanly', () => {
+  const listeners = new Map();
+  const processRef = {
+    once(signal, listener) { listeners.set(signal, listener); },
+    off(signal, listener) { if (listeners.get(signal) === listener) listeners.delete(signal); },
+  };
+  let stops = 0;
+  const remove = installDemoLoopSignalHandlers({ engine: { stop() { stops += 1; } }, processRef });
+  listeners.get('SIGTERM')();
+  listeners.get('SIGINT')();
+  assert.equal(stops, 1, 'duplicate shutdown signals cannot race the engine shutdown');
+  remove();
+  assert.equal(listeners.size, 0, 'the completed loop leaves no process-global listeners behind');
 });
 
 test('DEMO CONTROLLED VERDICT: a bounded unavailable window closes and the next ENTER is serviced', async () => {

@@ -90,6 +90,28 @@ export function createDemoKillSwitchRefresh({ session, killSwitchFile, exists = 
   };
 }
 
+/**
+ * Let an operator-initiated graceful stop unwind `runDemoLoop` so its `finally`
+ * releases the single-loop lock. Without this bridge, Node's default SIGTERM
+ * exit leaves the lock behind and the supervisor correctly refuses every
+ * replacement child as a possible concurrent trader.
+ */
+export function installDemoLoopSignalHandlers({ engine, processRef = process }) {
+  if (!engine || typeof engine.stop !== 'function') throw new TypeError('demo loop signal handlers require an engine with stop()');
+  let stopping = false;
+  const requestStop = () => {
+    if (stopping) return;
+    stopping = true;
+    engine.stop();
+  };
+  processRef.once('SIGTERM', requestStop);
+  processRef.once('SIGINT', requestStop);
+  return () => {
+    processRef.off('SIGTERM', requestStop);
+    processRef.off('SIGINT', requestStop);
+  };
+}
+
 /** Keep servicing symbols executable until a successful read proves them FLAT. */
 export function createDemoPositionAwareAllowlistProvider({ getScannedUniverse, getOpenPositions, startupPositionSymbols = [] }) {
   const protectedSymbols = new Set(startupPositionSymbols.filter((symbol) => typeof symbol === 'string'));
@@ -304,9 +326,14 @@ export async function runDemoLoop(dependencies = {}) {
         });
       },
     });
-    await engine.recover();
-    logger.info('demo loop started', { host: client.baseUrl, topN: config.engine.topN, trader: traderSource.name, purpose: config.engine.callPurpose, gate: gate !== null, virtualEquityUsd: 300 });
-    await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });
+    const removeSignalHandlers = installDemoLoopSignalHandlers({ engine });
+    try {
+      await engine.recover();
+      logger.info('demo loop started', { host: client.baseUrl, topN: config.engine.topN, trader: traderSource.name, purpose: config.engine.callPurpose, gate: gate !== null, virtualEquityUsd: 300 });
+      await engine.run({ intervalMs: config.engine.intervalMs, maxBackoffMs: config.engine.maxBackoffMs, jitterRatio: 0 });
+    } finally {
+      removeSignalHandlers();
+    }
     return engine;
   } finally {
     await releaseLock();
