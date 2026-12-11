@@ -12,10 +12,10 @@ or claim an acceptance step that did not occur.
 - The runtime test log was preserved at
   `.runtime/t_7400ecdf/evidence-2026-12-11/pnpm-test-cd3c3f9.log` with
   SHA-256 `30f3f9bd2a290c9c060df7aa9e9bc732dddba2b9c18c7599432b0a75c9116ebc`.
-- A self-contained Git bundle was created and verified with `git bundle verify`:
-  `.runtime/t_7400ecdf/evidence-2026-12-11/pr11-cd3c3f9.bundle`, SHA-256
-  `174e728f909c07bc976e9601addcea5c3a363c2fd4be5b573e59e80cb7ae4b8c`.
-  It contains `cd3c3f9dda85e1e35c5fd2dd99d11e2afd85505d` and complete history.
+- A self-contained, Git-tracked bundle was created and verified with
+  `git bundle verify`: `docs/evidence/pr11-c15946b.bundle`, SHA-256
+  `c63e430a162795b5a5c9d648f68cbb69cc398bbebf73d2cc127b9beabfa0e029`.
+  It contains `c15946bc22852025c4ee6f4ae961321d5b7a5786` and complete history.
 
 ## Runtime preflight and result
 
