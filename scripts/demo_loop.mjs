@@ -10,7 +10,7 @@ import { loadDemoCredentials, DEMO_SYMBOL } from '../src/config/demo.mjs';
 import { createBybitDemoRestClient } from '../src/demo/rest-client.mjs';
 import { createDemoExecutionAdapter } from '../src/execution/demo-adapter.mjs';
 import { createDemoSession } from '../src/session/demo-session-v2.mjs';
-import { createJournal } from '../src/state/journal.mjs';
+import { createJournal, createJournalEvent, JOURNAL_EVENT } from '../src/state/journal.mjs';
 import { createRestMarketDataAdapter } from '../src/market/rest-market-data-adapter.mjs';
 import { createTopUniverseMarketData, ENGINE_TIMEFRAMES } from '../src/market/top-universe.mjs';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
@@ -127,6 +127,12 @@ export function createDemoPositionAwareAllowlistProvider({ getScannedUniverse, g
     }
     return [...new Set([...(getScannedUniverse() ?? []), ...protectedSymbols])];
   };
+}
+
+/** A recovered position may retain exchange-native reduce-only SL/TP orders. */
+export function hasNonProtectiveWorkingOrders(openPositions, workingOrders) {
+  const positionSymbols = new Set((openPositions ?? []).map((position) => position.symbol));
+  return (workingOrders ?? []).some((order) => order.reduceOnly !== true || !positionSymbols.has(order.symbol));
 }
 
 async function bounded(step, operation) {
@@ -250,7 +256,11 @@ export async function runDemoLoop(dependencies = {}) {
     const [positions, orders] = await bounded('startup reconciliation', () => Promise.all([client.getPositions(SCOPE), client.getOpenOrders(SCOPE)]));
     const openPositions = (positions.list ?? []).filter((position) => Number(position.size) > 0);
     const workingOrders = (orders.list ?? []).filter((order) => ['New', 'PartiallyFilled', 'Untriggered'].includes(order.orderStatus));
-    if (workingOrders.length > 0) throw new Error('DEMO startup reconciliation found working orders; refusing a new entry until they are reconciled.');
+    // Exchange-native SL/TP orders are reduce-only and must not prevent an
+    // existing protected position from recovering into deterministic servicing.
+    // Any other working order remains an unknown execution state and fails
+    // closed before the loop can consider a new entry.
+    if (hasNonProtectiveWorkingOrders(openPositions, workingOrders)) throw new Error('DEMO startup reconciliation found non-protective working orders; refusing a new entry until they are reconciled.');
     logger.info('demo startup reconciled', { host: client.baseUrl, openPositions: openPositions.length, workingOrders: workingOrders.length });
 
     const killSwitch = dependencies.killSwitch ?? createKillSwitch();

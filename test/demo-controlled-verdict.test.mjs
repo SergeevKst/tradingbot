@@ -4,7 +4,7 @@ import fs, { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { acquireLock, createDemoCostModel, createDemoKillSwitchRefresh, createDemoTrader, createUnavailableDemoTrader, installDemoLoopSignalHandlers, recoverStaleLock } from '../scripts/demo_loop.mjs';
+import { acquireLock, createDemoCostModel, createDemoKillSwitchRefresh, createDemoTrader, createUnavailableDemoTrader, hasNonProtectiveWorkingOrders, installDemoLoopSignalHandlers, recoverStaleLock } from '../scripts/demo_loop.mjs';
 import { createControlledDemoTrader } from '../src/ai/controlled-demo-trader.mjs';
 import { createTradingEngine } from '../src/ai/trading-engine.mjs';
 import { topUniverse } from './fixtures/trader-context-snapshot.mjs';
@@ -119,6 +119,13 @@ test('DEMO loop stale-lock recovery archives only a proven dead owner and never 
   assert.deepEqual(live, { recovered: false, reason: 'LIVE_OWNER', owner: { pid: 99999 } });
   assert.equal(await fs.readFile(lockFile, 'utf8'), JSON.stringify({ pid: 99999, token: 'live-owner' }));
   await fs.rm(directory, { recursive: true, force: true });
+});
+
+test('DEMO loop startup permits only reduce-only protection for a reconciled open position', () => {
+  const position = [{ symbol: 'BTCUSDT', size: '0.001' }];
+  assert.equal(hasNonProtectiveWorkingOrders(position, [{ symbol: 'BTCUSDT', orderStatus: 'Untriggered', reduceOnly: true }]), false);
+  assert.equal(hasNonProtectiveWorkingOrders(position, [{ symbol: 'BTCUSDT', orderStatus: 'New', reduceOnly: false }]), true);
+  assert.equal(hasNonProtectiveWorkingOrders(position, [{ symbol: 'ETHUSDT', orderStatus: 'Untriggered', reduceOnly: true }]), true);
 });
 
 test('DEMO loop signal handler stops the engine once and unregisters cleanly', () => {
