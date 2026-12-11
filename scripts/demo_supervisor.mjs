@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { loadConfig } from '../src/config/env.mjs';
 import { createJournal, createJournalEvent, JOURNAL_EVENT } from '../src/state/journal.mjs';
-import { isDemoLoopHeartbeatFresh } from '../src/ops/demo-watchdog.mjs';
+import { isDemoLoopHeartbeatFresh, isDemoLoopStartupGraceActive } from '../src/ops/demo-watchdog.mjs';
 
 const RESTART_DELAY_MS = 5_000;
 const WATCHDOG_POLL_MS = 15_000;
@@ -37,8 +37,9 @@ async function run() {
         watchdogBusy = true;
         try {
           const heartbeat = await readHeartbeat();
-          if (Date.now() - startedAt <= maxAgeMs && heartbeat === null) return;
-          if (isDemoLoopHeartbeatFresh(heartbeat, { pid: childPid, maxAgeMs })) return;
+          const now = Date.now();
+          if (isDemoLoopStartupGraceActive(heartbeat, { pid: childPid, startedAt, now, maxAgeMs })) return;
+          if (isDemoLoopHeartbeatFresh(heartbeat, { pid: childPid, now, maxAgeMs })) return;
           watchdogTriggered = true;
           const ageMs = heartbeat ? Date.now() - Date.parse(heartbeat.lastCycleAt) : null;
           console.error('[demo-supervisor] child heartbeat stale; terminating hung child', { childPid, ageMs, maxAgeMs });
